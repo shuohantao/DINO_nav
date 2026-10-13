@@ -1,0 +1,251 @@
+"""Training-free DINO point-splat MPC. Habitat is confined to the sensor backend.
+
+Coordinates: camera x right, y down, z forward. Planar pose is (x,z,yaw),
+positive yaw turns right. Metric depth is an explicit RGB-D sensor assumption.
+"""
+from __future__ import annotations
+import heapq
+import itertools
+import math
+import os
+from pathlib import Path
+import numpy as np
+from PIL import Image
+
+ACTIONS = ('forward', 'left', 'right')
+STEP = 0.15
+TURN = math.radians(15)
+
+def normalize(x):
+    return x / np.maximum(np.linalg.norm(x, axis=-1, keepdims=True), 1e-8)
+
+def motion(pose, action):
+    x, z, yaw = pose
+    if action == 'forward':
+        x += STEP * math.sin(yaw)
+        z += STEP * math.cos(yaw)
+    elif action == 'left':
+        yaw -= TURN
+    elif action == 'right':
+        yaw += TURN
+    elif action != 'stop':
+        raise ValueError(action)
+    return np.array([x, z, yaw])
+
+def rotation(yaw):
+    c, s = math.cos(yaw), math.sin(yaw)
+    return np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
+
+class Dino:
+    def __init__(self):
+        import torch
+        os.environ.setdefault('TORCH_HOME', str(Path(__file__).resolve().parent / '.cache' / 'torch'))
+        self.torch = torch
+        torch.set_num_threads(4)
+        self.device = 'cuda' if torch.cuda.is_available() else 'cpu'
+        self.model = torch.hub.load('facebookresearch/dinov2:e1277af2ba9496fbadf7aec6eba56e8d882d1e35', 'dinov2_vits14',
+                                    trust_repo=True, skip_validation=True).eval().to(self.device)
+
+    def __call__(self, rgb):
+        t = self.torch
+        a = np.asarray(Image.fromarray(rgb).resize((224,224)), dtype=np.float32) / 255
+        x = t.from_numpy(a).permute(2,0,1)[None].to(self.device)
+        mean = t.tensor([.485,.456,.406], device=self.device)[None,:,None,None]
+        std = t.tensor([.229,.224,.225], device=self.device)[None,:,None,None]
+        with t.inference_mode(), t.autocast(self.device, enabled=self.device=='cuda'):
+            out = self.model.forward_features((x-mean)/std)
+        patch = normalize(out['x_norm_patchtokens'][0].float().cpu().numpy().reshape(16,16,-1))
+        descriptor = normalize(out['x_norm_clstoken'][0].float().cpu().numpy())
+        return patch, descriptor
+
+class LocalMap:
+    """Unoptimized feature surfels from ONLY the current executed RGB-D view."""
+    def __init__(self, depth, features):
+        # A 4 x 4 grid of depth samples per feature patch preserves depth discontinuities.
+        h, w = depth.shape
+        v, u = np.mgrid[0:64,0:64]
+        px, py = (u+.5)*w/64, (v+.5)*h/64
+        d = depth[np.minimum(py.astype(int),h-1), np.minimum(px.astype(int),w-1)]
+        valid = np.isfinite(d) & (d>.05) & (d<15)
+        xyz = np.stack([(px-w/2)*d/(w/2), (py-h/2)*d/(w/2), d],-1)
+        self.points = xyz[valid]
+        self.features = features[v//4,u//4][valid]
+
+    def render(self, pose):
+        # Forward splat to the native DINO patch grid, with nearest-depth visibility.
+        x,z,yaw = pose
+        p = (self.points - [x,0,z]) @ rotation(yaw)
+        valid = p[:,2]>.05
+        p, f = p[valid], self.features[valid]
+        u = np.floor(8*p[:,0]/p[:,2]+8).astype(int)
+        v = np.floor(8*p[:,1]/p[:,2]+8).astype(int)
+        valid = (u>=0)&(u<16)&(v>=0)&(v<16)
+        u,v,p,f = u[valid],v[valid],p[valid],f[valid]
+        output = np.zeros((256,self.features.shape[-1]),np.float32)
+        mask = np.zeros(256,bool)
+        if len(p):
+            order = np.argsort(p[:,2],kind='stable')
+            ids = v[order]*16+u[order]
+            unique, first = np.unique(ids,return_index=True)
+            output[unique] = f[order[first]]
+            mask[unique] = True
+        return output.reshape(16,16,-1), mask.reshape(16,16)
+
+    def collision(self, pose):
+        # Camera height 1.2 m. Exclude floor/ceiling; conservative swept path sampling
+        # is done by the planner at each 15 cm step (radius exceeds step length).
+        x,z,_ = pose
+        p = self.points
+        body = (p[:,1]>-.25)&(p[:,1]<1.05)
+        return bool(np.any(body & ((p[:,0]-x)**2+(p[:,2]-z)**2 < .25**2)))
+
+def feature_loss(pred, target, mask):
+    coverage = float(mask.mean())
+    if coverage < .35:
+        return 10.0
+    cosine = 1 - np.sum(normalize(pred[mask])*normalize(target[mask]),-1)
+    return float(cosine.mean() + .4*(1-coverage))
+
+def render_rgb_check(rgb,depth,pose):
+    """Independent pixel-resolution geometry audit, not used by the planner."""
+    h,w=depth.shape
+    v,u=np.mgrid[:h,:w]
+    p=np.stack([(u+.5-w/2)*depth/(w/2),(v+.5-h/2)*depth/(w/2),depth],-1).reshape(-1,3)
+    p=(p-[pose[0],0,pose[1]]) @ rotation(pose[2])
+    colors=rgb.reshape(-1,3)
+    valid=p[:,2]>.05
+    p,colors=p[valid],colors[valid]
+    x=np.floor(w/2*p[:,0]/p[:,2]+w/2).astype(int)
+    y=np.floor(w/2*p[:,1]/p[:,2]+h/2).astype(int)
+    valid=(x>=0)&(x<w)&(y>=0)&(y<h)
+    x,y,p,colors=x[valid],y[valid],p[valid],colors[valid]
+    order=np.argsort(p[:,2],kind='stable')
+    ids,first=np.unique(y[order]*w+x[order],return_index=True)
+    rendered=np.zeros((h*w,3),np.uint8); mask=np.zeros(h*w,bool)
+    rendered[ids]=colors[order[first]]; mask[ids]=True
+    return rendered.reshape(h,w,3),mask.reshape(h,w)
+
+class Planner:
+    """Deliberately receives no simulator, target pose, navmesh, or ground-truth map."""
+    def __init__(self, horizon=3):
+        self.horizon = horizon
+
+    def plan(self, local, goal):
+        current,current_mask=local.render(np.zeros(3))
+        candidates = [(1.15*feature_loss(current,goal,current_mask),('stop',))]
+        sequences=itertools.chain.from_iterable(itertools.product(ACTIONS,repeat=h) for h in range(1,self.horizon+1))
+        for seq in sequences:
+            pose = np.zeros(3)
+            costs = []
+            for action in seq:
+                pose = motion(pose, action)
+                if local.collision(pose):
+                    break
+                pred, mask = local.render(pose)
+                costs.append(feature_loss(pred,goal,mask))
+            if len(costs)==len(seq):
+                cost = costs[-1]+.15*np.mean(costs)+.001*sum(a!='forward' for a in seq)
+                candidates.append((float(cost),seq))
+        if not candidates:
+            return 'left', {'fallback':'no feasible rollout'}
+        candidates.sort()
+        return candidates[0][1][0], {'cost':candidates[0][0], 'sequence':candidates[0][1]}
+
+class Graph:
+    def __init__(self):
+        self.nodes=[]
+        self.edges={}
+
+    def add(self, features, descriptor, actions=None):
+        i=len(self.nodes)
+        self.nodes.append((features,descriptor))
+        self.edges[i]=[]
+        if i and actions:
+            self.edges[i-1].append((i,list(actions)))
+        return i
+
+    def nearest(self, descriptor):
+        return int(np.argmax(np.stack([n[1] for n in self.nodes]) @ descriptor))
+
+    def route(self, start, goal):
+        queue=[(0,start,[])]
+        seen=set()
+        while queue:
+            cost,node,path=heapq.heappop(queue)
+            if node in seen: continue
+            if node==goal: return path
+            seen.add(node)
+            for nxt,actions in self.edges[node]:
+                heapq.heappush(queue,(cost+len(actions),nxt,path+[(nxt,actions)]))
+        raise ValueError(f'No collected directed route from {start} to {goal}')
+
+class HabitatRoom:
+    def __init__(self, scene, floor_height=0.0, dataset_config=None):
+        import habitat_sim as hs
+        import magnum as mn
+        from habitat_sim.utils.common import quat_from_angle_axis
+        self.hs=hs; self.quat=quat_from_angle_axis
+        self.floor_height=floor_height
+        cfg=hs.SimulatorConfiguration()
+        stage=scene.with_suffix('.stage_config.json')
+        cfg.scene_id=str((stage if stage.exists() else scene).resolve())
+        if dataset_config is not None:
+            cfg.scene_dataset_config_file=str(Path(dataset_config).resolve())
+        # WSL's EGL device need not have a matching CUDA device. -1 lets EGL
+        # select its renderer independently; DINO still uses CUDA explicitly.
+        cfg.gpu_device_id=int(os.environ.get('HABITAT_GPU_DEVICE','-1'))
+        cfg.enable_physics=False
+        cfg.create_renderer=True
+        agent=hs.agent.AgentConfiguration()
+        specs=[]
+        for name,kind in [('rgb',hs.SensorType.COLOR),('depth',hs.SensorType.DEPTH)]:
+            sensor=hs.CameraSensorSpec()
+            sensor.uuid=name; sensor.sensor_type=kind
+            sensor.resolution=[224,224]; sensor.position=mn.Vector3(0.,1.2,0.)
+            sensor.hfov=mn.Deg(90.)
+            specs.append(sensor)
+        agent.sensor_specifications=specs
+        agent.action_space={name:hs.agent.ActionSpec(
+            {'forward':'move_forward','left':'turn_left','right':'turn_right'}[name],
+            hs.agent.ActuationSpec(amount=STEP if name=='forward' else 15)) for name in ACTIONS}
+        self.sim=hs.Simulator(hs.Configuration(cfg,[agent]))
+        settings=hs.NavMeshSettings(); settings.set_defaults()
+        settings.agent_radius=.2; settings.agent_height=1.5
+        if not self.sim.pathfinder.is_loaded and not self.sim.recompute_navmesh(self.sim.pathfinder,settings):
+            raise RuntimeError('Could not build room navmesh')
+        self.agent=self.sim.initialize_agent(0)
+        self.calls=0
+
+    def reset(self, pose):
+        # Episode setup only. Never used by Planner for lookahead.
+        state=self.hs.AgentState()
+        state.position=self.sim.pathfinder.snap_point(np.array([pose[0],self.floor_height,-pose[1]]))
+        if not np.isfinite(state.position).all():
+            raise ValueError('Episode pose is outside the room navmesh')
+        state.rotation=self.quat(-pose[2],np.array([0.,1.,0.]))
+        self.agent.set_state(state)
+        return self.observe()
+
+    def observe(self):
+        self.calls+=1
+        obs=self.sim.get_sensor_observations()
+        return obs['rgb'][...,:3], obs['depth']
+
+    def step(self, action):
+        if action=='stop': return self.observe()
+        self.calls+=1
+        obs=self.sim.step(action)
+        return obs['rgb'][...,:3],obs['depth']
+
+    def position(self):
+        # Evaluation only; never passed to Planner.
+        return self.agent.get_state().position.tolist()
+
+    def heading(self):
+        import quaternion
+        matrix=quaternion.as_rotation_matrix(self.agent.get_state().rotation)
+        forward=matrix @ np.array([0.,0.,-1.])
+        return float(math.atan2(forward[0],-forward[2]))
+
+    def close(self):
+        self.sim.close()

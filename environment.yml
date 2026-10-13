@@ -1,0 +1,12 @@
+# Base environment; setup_wsl.sh then installs requirements.txt and PyTorch.
+channels:
+  - conda-forge
+  - aihabitat
+dependencies:
+  - python=3.9
+  - habitat-sim=0.3.3
+  - headless
+  - numpy=1.26.4
+  - numba=0.60.0
+  - pillow=10.4.0
+  - pip
