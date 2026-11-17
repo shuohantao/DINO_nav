@@ -23,6 +23,9 @@ fi
 if [ ! -x "$ENV_PATH/bin/python" ]; then
     .tools/bin/micromamba create -y -p "$ENV_PATH" -f environment.yml
 else
+    # A standalone PyTorch reinstall may upgrade NumPy and Pillow beyond the
+    # versions required by Habitat-Sim before the full pip install can repair them.
+    "$ENV_PATH/bin/python" -m pip install numpy==1.26.4 Pillow==10.4.0
     # An existing prefix must provide the same Habitat/Python base as a fresh install.
     "$ENV_PATH/bin/python" -c 'import sys, habitat_sim; assert sys.version_info[:2] == (3, 9), "Python 3.9 required"; assert habitat_sim.__version__ == "0.3.3", "Habitat-Sim 0.3.3 required"'
 fi
