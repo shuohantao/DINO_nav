@@ -71,25 +71,27 @@ class LocalMap:
         self.points = xyz[valid]
         self.features = features[v//4,u//4][valid]
 
+    def visible_patches(self, pose):
+        """Return the common score mask and the source point nearest each visible patch."""
+        x, z, yaw = pose
+        points = (self.points - [x, 0, z]) @ rotation(yaw)
+        source = np.flatnonzero(points[:, 2] > .05)
+        points = points[source]
+        u = np.floor(8 * points[:, 0] / points[:, 2] + 8).astype(int)
+        v = np.floor(8 * points[:, 1] / points[:, 2] + 8).astype(int)
+        inside = (u >= 0) & (u < 16) & (v >= 0) & (v < 16)
+        order = np.argsort(points[inside, 2], kind='stable')
+        pixel_ids = (v[inside] * 16 + u[inside])[order]
+        visible, first = np.unique(pixel_ids, return_index=True)
+        mask = np.zeros(256, bool)
+        mask[visible] = True
+        return mask.reshape(16, 16), source[inside][order[first]]
+
     def render(self, pose):
-        # Forward splat to the native DINO patch grid, with nearest-depth visibility.
-        x,z,yaw = pose
-        p = (self.points - [x,0,z]) @ rotation(yaw)
-        valid = p[:,2]>.05
-        p, f = p[valid], self.features[valid]
-        u = np.floor(8*p[:,0]/p[:,2]+8).astype(int)
-        v = np.floor(8*p[:,1]/p[:,2]+8).astype(int)
-        valid = (u>=0)&(u<16)&(v>=0)&(v<16)
-        u,v,p,f = u[valid],v[valid],p[valid],f[valid]
-        output = np.zeros((256,self.features.shape[-1]),np.float32)
-        mask = np.zeros(256,bool)
-        if len(p):
-            order = np.argsort(p[:,2],kind='stable')
-            ids = v[order]*16+u[order]
-            unique, first = np.unique(ids,return_index=True)
-            output[unique] = f[order[first]]
-            mask[unique] = True
-        return output.reshape(16,16,-1), mask.reshape(16,16)
+        mask, source = self.visible_patches(pose)
+        output = np.zeros((16, 16, self.features.shape[-1]), np.float32)
+        output[mask] = self.features[source]
+        return output, mask
 
     def collision(self, pose):
         # Camera height 1.2 m. Exclude floor/ceiling; conservative swept path sampling
@@ -107,12 +109,14 @@ def feature_loss(pred, target, mask):
     return float(cosine.mean() + .4*(1-coverage))
 
 def render_rgb_check(rgb,depth,pose):
-    """Independent pixel-resolution geometry audit, not used by the planner."""
+    """Pixel-resolution RGB splat used by the projection check and RGB baseline."""
     h,w=depth.shape
     v,u=np.mgrid[:h,:w]
-    p=np.stack([(u+.5-w/2)*depth/(w/2),(v+.5-h/2)*depth/(w/2),depth],-1).reshape(-1,3)
+    valid=np.isfinite(depth)&(depth>.05)&(depth<15)
+    d=depth[valid]
+    p=np.stack([(u[valid]+.5-w/2)*d/(w/2),(v[valid]+.5-h/2)*d/(w/2),d],-1)
     p=(p-[pose[0],0,pose[1]]) @ rotation(pose[2])
-    colors=rgb.reshape(-1,3)
+    colors=rgb[valid]
     valid=p[:,2]>.05
     p,colors=p[valid],colors[valid]
     x=np.floor(w/2*p[:,0]/p[:,2]+w/2).astype(int)
@@ -132,7 +136,11 @@ class Planner:
 
     def plan(self, local, goal):
         current,current_mask=local.render(np.zeros(3))
-        candidates = [(1.15*feature_loss(current,goal,current_mask),('stop',))]
+        current_loss = feature_loss(current,goal,current_mask)
+        candidates = [(1.15*current_loss,('stop',))]
+        # Multiple action sequences visit the same predicted pose. Predictions
+        # are valid only for this observation and target.
+        losses = {(0.,0.,0.): current_loss}
         sequences=itertools.chain.from_iterable(itertools.product(ACTIONS,repeat=h) for h in range(1,self.horizon+1))
         for seq in sequences:
             pose = np.zeros(3)
@@ -141,8 +149,11 @@ class Planner:
                 pose = motion(pose, action)
                 if local.collision(pose):
                     break
-                pred, mask = local.render(pose)
-                costs.append(feature_loss(pred,goal,mask))
+                key = tuple(pose)
+                if key not in losses:
+                    pred, mask = local.render(pose)
+                    losses[key] = feature_loss(pred,goal,mask)
+                costs.append(losses[key])
             if len(costs)==len(seq):
                 cost = costs[-1]+.15*np.mean(costs)+.001*sum(a!='forward' for a in seq)
                 candidates.append((float(cost),seq))
@@ -218,8 +229,10 @@ class HabitatRoom:
 
     def reset(self, pose):
         # Episode setup only. Never used by Planner for lookahead.
+        # pose is [x, -z, yaw] on floor_height, or [x, -z, yaw, world_y] in multi-floor scans.
+        height=pose[3] if len(pose)>3 else self.floor_height
         state=self.hs.AgentState()
-        state.position=self.sim.pathfinder.snap_point(np.array([pose[0],self.floor_height,-pose[1]]))
+        state.position=self.sim.pathfinder.snap_point(np.array([pose[0],height,-pose[1]]))
         if not np.isfinite(state.position).all():
             raise ValueError('Episode pose is outside the room navmesh')
         state.rotation=self.quat(-pose[2],np.array([0.,1.,0.]))

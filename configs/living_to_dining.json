@@ -1,0 +1,8 @@
+{
+  "description": "Matterport3D 17DRP5sb8fy, living room (region 7) to dining room (region 5)",
+  "start": [-4.32309, 1.48085, 1.5707963267948966],
+  "collection_destination": [0.256208, 0.072447, -1.35199],
+  "goal": [-0.675027, 1.16086, 0.0],
+  "floor_height": 0.072447,
+  "collection_goal_radius": 0.10
+}

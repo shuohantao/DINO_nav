@@ -5,8 +5,189 @@ observation/action graph, and local feature-space model-predictive control (MPC)
 The reproducible demo navigates from a bedroom to a TV room in a real
 Matterport3D scan rendered by Habitat-Sim.
 
+The repository collects navigation data in two ways. The
+[course benchmark](#course-benchmark) records a short survey for each of 40
+frozen episodes in one scan.
+[Room-covering trajectories](#room-covering-trajectories-across-scans) record
+one long trajectory per scan, across as many scans as requested, and sample
+start/goal pairs around each one.
+
 No checkpoints, scene files, or generated results are included in this repository.
-The commands below download the required assets and reproduce the complete pipeline.
+The commands below download the public assets and reproduce the complete pipeline.
+Scans beyond the public example require Matterport3D access; see
+[More Matterport3D scans](#more-matterport3d-scans).
+
+## Course benchmark
+
+The benchmark measures whether graph memory helps reach a photographed goal
+and whether local DINO feature planning improves the final pose. It uses one
+Matterport3D scan (`17DRP5sb8fy`) from Habitat's MP3D v1.1 example. The data
+consist of rendered 224 × 224 RGB-D observations, a goal RGB image, and a
+directed survey recorded for each episode. Evaluation measures navigation
+with prior coverage in this building. [Habitat dataset registry](https://github.com/facebookresearch/habitat-sim/blob/v0.3.3/src_python/habitat_sim/utils/datasets_download.py#L130-L135)
+
+| Frozen split | Within one room | Across rooms | Use |
+|---|---:|---:|---|
+| Validation | 5 | 5 | Tune and freeze settings |
+| Held-out test | 15 | 15 | Score all four methods on the same 30 episodes |
+
+The minimum start-to-goal separation is **0.75 m along the survey within a
+room** and **3.00 m along the survey across rooms**. On the held-out split,
+the corresponding ranges are 0.75–1.65 m and 3.01–8.74 m. The
+previous bedroom-to-TV-room demo is a separate pilot. Room interiors and
+corridors can recur across splits. Each episode has a distinct start and
+goal location. The split tests new episodes within a mapped scene. For many
+scans with one shared trajectory each, see
+[Room-covering trajectories across scans](#room-covering-trajectories-across-scans).
+
+| Method | How it navigates | Question answered by comparing with the full method |
+|---|---|---|
+| Graph + feature MPC (`graph_mpc`) | Retrieve start and goal nodes with DINO CLS, replay the route, then refine with projected patch features. | Full method |
+| Local feature MPC (`local_mpc`) | Run the same feature MPC directly from the start using the current RGB-D view and goal image. | Does prior route memory help, particularly across rooms? |
+| Graph replay (`graph_replay`) | Use the same retrieval and recorded actions, then issue STOP at the retrieved node. | How much position and heading error does local refinement remove? |
+| Graph + RGB-splat MPC (`graph_rgb_mpc`) | Follow the same replay, project current RGB into each candidate view, then encode that view with DINO to score it. | What changes in alignment and decision time when the controller projects features directly? |
+
+**Episode construction.** The fixed manifest stores start and goal poses as
+`[world_x, -world_z, yaw_radians]`. Mapping always begins at `survey_start`
+and executes the original `survey` tape (`F`, `L`, `R`). Navigation begins
+at the separately sampled `start`. A seeded sampler places both navigation
+poses 0.12–0.60 m walking distance from their nearest recorded waypoint
+(their **anchor**), with a heading offset of up to 30°. The start anchor
+precedes the goal anchor on the directed route. Sampling gives preference
+to underrepresented goal thirds within each split and route class. The 30
+test goals fall in the early, middle, and late thirds in counts of 8, 10,
+and 12. The shortest within-room survey is 0.90 m long.
+[Frozen episode manifest](configs/course_benchmark.json)
+
+For each survey step, Habitat measures the shortest navigable distance between
+its consecutive camera positions. `along_survey_m` sums those distances from
+the start anchor to the goal anchor. Turns in place and the off-route offsets
+contribute zero. This sum determines eligibility. The manifest also records
+the unrestricted shortest path between the sampled poses (`geodesic_m`) and
+their straight-line distance (`straight_line_m`) for analysis. The data check
+replays the survey, verifies both anchors and the separation, and checks that
+both navigation images are absent from the survey.
+
+**Matched trials.** Every method starts at the same sampled navigation pose with the same
+goal photograph, deterministic 15 cm forward and 15° turn actions, and a
+250-action budget including STOP. The three graph methods share identical
+memory, retrieval, and edge costs. All local controllers use horizon 3, the
+same collision checks, patch loss, visibility mask, and STOP candidate. The
+RGB predictor splats at image resolution, leaves uncovered pixels black, and
+re-encodes with the same frozen ViT-S/14. The feature predictor splats
+directly to the 16 × 16 patch grid. Goal pose and global geometry are
+available only to episode setup and scoring.
+
+**Scoring.** A success requires an explicit STOP within **0.30 m Euclidean
+position error and 15° wrapped heading error**. Budget exhaustion and an
+unreachable retrieved node both count as failures. Report successes out of 30 overall and out of 15 per route group,
+with the paired difference in success rate between methods. Report median
+final position and heading errors across all trials, distance traveled,
+action count, and planning latency. The runner records graph retrieval and
+routing time once and local decision time per replan in milliseconds. Local
+timing includes current-view encoding and candidate scoring. It excludes
+survey collection, goal encoding, simulator stepping, and file writes.
+Compare median per-episode local decision times for the two graph + MPC
+methods on the same device. The proposal targets correspond to at least
+24/30 full-method successes, six more successes than local MPC, and lower
+median final position error than replay alone.
+
+After the environment, scene, and checkpoint setup below, run:
+
+```bash
+# Check every episode in Habitat. No model inference is needed.
+bash run_wsl.sh benchmark.py --split all --check-data
+
+# Generate another seeded draw on the same surveys into a new file.
+bash run_wsl.sh resample_benchmark.py --seed 42 --output configs/alternative_pairs.json
+bash run_wsl.sh benchmark.py --manifest configs/alternative_pairs.json --split all --check-data
+
+# Run all four methods on a single validation episode.
+bash run_wsl.sh benchmark.py --episode val-short-01 --output outputs/course_one_episode
+
+# Use validation for tuning. Run the held-out split with the frozen settings.
+bash run_wsl.sh benchmark.py --split val --output outputs/course_val
+bash run_wsl.sh benchmark.py --split test --output outputs/course_test
+```
+
+Each run writes one compact JSON report per episode, with all four outcomes,
+action traces, and timings. Use a fresh output directory for a repeat. The
+original demo and its visualizations use the separate pipeline below.
+
+To watch the **collected benchmark surveys**, run
+`bash run_wsl.sh visualize_benchmark.py`. It replays the frozen actions in
+Habitat and writes 720p MP4s to `outputs/benchmark_videos_resampled/`. The four
+compilations group episodes by split and route length. The `val/` and `test/`
+subdirectories hold individual clips. Each frame pairs RGB, metric depth,
+and DINO features with the navigation start, held-out goal, and survey camera path. All clips share
+one depth scale and one feature-color projection fitted on validation surveys.
+
+## Room-covering trajectories across scans
+
+[`collect_trajectories.py`](collect_trajectories.py) builds a second kind of
+dataset. Instead of one short survey per episode, each scan gets **one long
+trajectory that visits every reachable room**. Many start/goal pairs are then
+drawn around that trajectory.
+
+**Trajectory.** Rooms are the annotated regions in each scan's `.house` file.
+Stairs, outdoor areas, and junk regions are left out by default
+(`--exclude-labels`). For each room, the collector samples walkable floor
+inside the room outline every 0.2 m. It selects a stop deep inside the room,
+favoring distance from the outline and discounting points with less than
+0.3 m of open floor around them. It keeps the navmesh island that reaches the
+most rooms. The stops form a short open tour, found by trying nearest
+neighbor from every start, then 2-opt. Habitat's greedy geodesic follower
+drives the tour with the benchmark's 15 cm and 15° actions. On reaching each
+stop, the agent turns right 23 times for a full view. The result is stored
+like the surveys: a start pose and an `F`/`L`/`R` tape. Collection is
+deterministic and does not depend on `--seed`. Each room is reported as
+`covered` (the trajectory entered its outline), `missed`, `unreachable` (no
+walkable floor on the chosen island, such as a floor without navigable
+stairs), or `excluded`.
+
+**Episodes.** Each endpoint lies 0.12–0.60 m by walking distance from its
+nearest trajectory waypoint (`--gap-min`, `--gap-max`) and inside an included
+room. Its heading is within 30° of that waypoint's heading, the same rule as
+`resample_benchmark.py`. A pair is accepted when the shortest navigable path
+from start to goal is at least `--d-min` (default 3 m). By default the start
+anchor precedes the goal anchor, because the graph methods replay a directed
+chain; `--undirected` drops that requirement. Each scan's random stream
+depends only on `--seed` and the scan ID, so adding scans leaves the other
+scans' episodes unchanged. A scan is skipped and replaced by the next
+candidate if it lacks room annotations, reachable rooms, or
+`--episodes-per-scan` valid pairs.
+
+Poses are `[world_x, -world_z, yaw_radians, world_y]`. The fourth value
+selects the floor in multi-storey scans; `HabitatRoom.reset` accepts both
+pose forms.
+
+Without `--data-dir`, the collector uses the one public example scan. For
+more scans, first follow [More Matterport3D scans](#more-matterport3d-scans).
+The commands below assume the scans are in `data/scene_datasets/mp3d/`.
+`--num-scans` sets how many scans to collect and defaults to every scan found.
+Each trajectory is capped at `--max-steps` actions (default 10,000). Run
+`bash run_wsl.sh collect_trajectories.py --help` for every option.
+
+```bash
+# Example scan only: one trajectory and 50 episodes.
+bash run_wsl.sh collect_trajectories.py --output outputs/tours_example
+
+# The first 20 scans in sorted order, 100 episodes each, at least 5 m apart.
+bash run_wsl.sh collect_trajectories.py --data-dir data/scene_datasets/mp3d \
+  --num-scans 20 --episodes-per-scan 100 --d-min 5 --output configs/mp3d_tours
+
+# Explicit candidate scans; --num-scans would cap how many succeed.
+bash run_wsl.sh collect_trajectories.py --data-dir data/scene_datasets/mp3d \
+  --scans 2azQ1b91cZZ 8194nk5LbLH --output configs/mp3d_tours_subset
+
+# Replay each tape with rendering and re-verify every episode.
+bash run_wsl.sh collect_trajectories.py --data-dir data/scene_datasets/mp3d --check configs/mp3d_tours
+```
+
+The output folder holds `manifest.json`, with settings, collected and skipped
+scans, and coverage. It also holds one `<scan>.json` per scan, with the
+trajectory, room table, and episodes. On the example scan, the tour covers all
+10 rooms in 544 actions (32.0 m). `benchmark.py` does not read this format yet.
 
 ## What the pipeline does
 
@@ -102,8 +283,9 @@ data/mp3d_example/
 
 The scene config supplies the coordinate orientation and navigation assets;
 do not replace it with a synthetic-room config. Review the distributed
-`MP_TOS.pdf` for dataset usage terms. Only this public example is required;
-the full Matterport3D dataset is not needed.
+`MP_TOS.pdf` for dataset usage terms. The demo and the course benchmark need
+only this public example. Collecting trajectories across many scans needs the
+full dataset; see [More Matterport3D scans](#more-matterport3d-scans).
 
 To extract a previously downloaded archive or use another local destination:
 
@@ -113,6 +295,68 @@ bash run_wsl.sh download_real_scene.py \
 ```
 
 For a custom destination, pass `--data-dir /path/to/mp3d_example` to the runner.
+
+### More Matterport3D scans
+
+The other 89 Matterport3D scans are not public, and no script in this
+repository can download them. Getting them takes five steps.
+
+1. **Request access.** Sign the Matterport3D Terms of Use
+   ([form](http://kaldir.vc.in.tum.de/matterport/MP_TOS.pdf); a copy is at
+   `data/mp3d_example/MP_TOS.pdf`) using your institutional email address.
+   Send it to `matterport3d@googlegroups.com`. The Matterport3D team then
+   grants download access, which comes with the official `download_mp.py`
+   script. Keep that script out of version control, for example in `data/`,
+   which Git ignores.
+2. **Download only the Habitat archive.** You do not need the raw dataset.
+   The script requires Python 2.7, which the DINO-Nav environment does not
+   include, so run it with a separate Python 2.7 interpreter:
+
+   ```bash
+   python download_mp.py --task habitat -o data/mp3d_download/
+   ```
+
+   The archive is about 15 GB.
+3. **Extract the archive** into `data/scene_datasets/mp3d/`. Each scan must end
+   up in a folder named after its scan ID, with files of the same name:
+
+   ```text
+   data/scene_datasets/mp3d/
+     mp3d.scene_dataset_config.json   added in step 4
+     <scan>/
+       <scan>.glb                     textured mesh that Habitat renders
+       <scan>.navmesh                 walkable surface for motion and geodesic distances
+       <scan>.house                   room outlines and labels
+       <scan>_semantic.ply            semantic mesh named by the dataset config
+     ...
+   ```
+
+4. **Add the scene dataset config** to that folder. Habitat publishes it at
+   [`mp3d.scene_dataset_config.json`](http://dl.fbaipublicfiles.com/habitat/mp3d/config_v1/mp3d.scene_dataset_config.json).
+   The copy in the example archive is identical:
+
+   ```bash
+   cp data/mp3d_example/mp3d.scene_dataset_config.json data/scene_datasets/mp3d/
+   ```
+
+5. **Check the layout and collect from one scan.** The loop prints any scan
+   that is missing a file that the trajectory collector reads.
+
+   ```bash
+   ls data/scene_datasets/mp3d/*/*.glb | wc -l
+   for dir in data/scene_datasets/mp3d/*/; do
+     scan=$(basename "$dir")
+     for ext in .glb .navmesh .house; do
+       [ -f "$dir$scan$ext" ] || echo "missing $dir$scan$ext"
+     done
+   done
+   bash run_wsl.sh collect_trajectories.py --data-dir data/scene_datasets/mp3d \
+     --num-scans 1 --episodes-per-scan 5 --output outputs/tours_smoke
+   ```
+
+`data/` is ignored by Git, so the scans stay local. Leave the example in
+`data/mp3d_example/`, where the demo and benchmark expect it. The scan
+`17DRP5sb8fy` therefore appears in both folders.
 
 ## 3. Download the DINO checkpoint
 
@@ -244,6 +488,9 @@ bash run_wsl.sh -m pip check
   uses point splatting, not optimized Gaussian splatting or a learned dynamics model.
 - Metric RGB-D, calibrated planar actions, and a static scene are assumed.
 - Data collection is navmesh-guided; autonomous exploration is not implemented.
+- Room-covering trajectories have been collected only on the public example
+  scan, which has one floor. Tours that climb stairs between floors are
+  untested, and `benchmark.py` cannot yet evaluate that format.
 - The graph in this demo is a directed chain. Traversal replays actions open-loop,
   then invokes local MPC. It does not yet test branching routes, online graph
   relocalization, motion noise, or physical mobile-robot dynamics.
@@ -255,7 +502,10 @@ bash run_wsl.sh -m pip check
 ## Source layout and Git policy
 
 ```text
-configs/long_route.json  Reproducible benchmark episode
+configs/course_benchmark.json  Frozen validation and test episodes
+benchmark.py            Matched evaluation and dataset verification
+collect_trajectories.py Room-covering trajectories and episode sampling across MP3D scans
+configs/long_route.json  Reproducible pilot episode
 navigation.py           Frozen encoder, directed graph, feature renderer, MPC, Habitat backend
 run_pipeline.py         Collection and matched navigation trials
 visualize.py            Panels, videos, PCA, and media checks
@@ -277,6 +527,8 @@ remain governed by their upstream licenses and dataset terms.
 
 ## Upstream sources
 
+- [Matterport3D dataset and Terms of Use](https://github.com/niessner/Matterport)
+- [Habitat-Sim Matterport3D download notes](https://github.com/facebookresearch/habitat-sim/blob/main/DATASETS.md)
 - [DINOv2 source and pretrained models](https://github.com/facebookresearch/dinov2)
 - [Habitat-Sim v0.3.3 installation instructions](https://github.com/facebookresearch/habitat-sim/tree/v0.3.3)
 - [Habitat official example dataset registry](https://github.com/facebookresearch/habitat-sim/blob/v0.3.3/src_python/habitat_sim/utils/datasets_download.py)

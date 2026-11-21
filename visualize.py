@@ -60,15 +60,7 @@ def write_video(path, frames, size, fps):
     return dict(frames=count, fps=fps, size=size)
 
 
-def export(run_dir, fps=6):
-    root = Path(run_dir)
-    data = load_arrays(root / 'collection.npz', ['rgb', 'features', 'positions_eval'])
-    config = json.loads((root / 'episode.json').read_text())
-    if len(data['rgb']) != len(config['actions']) + 1:
-        raise ValueError('Collection must contain one initial image plus one image per action')
-
-    # One PCA fit and one color scale are shared across collection, goal and execution.
-    x = data['features'].reshape(-1, data['features'].shape[-1])[::3]
+def fit_feature_colors(x):
     mean = x.mean(0)
     centered = x - mean
     _, basis = np.linalg.eigh(centered.T @ centered)
@@ -77,11 +69,27 @@ def export(run_dir, fps=6):
         if basis[np.argmax(abs(basis[:, index])), index] < 0:
             basis[:, index] *= -1
     low, high = np.percentile(centered @ basis, [1, 99], axis=0)
-    np.savez(root / 'pca.npz', mean=mean, basis=basis, low=low, high=high)
+    return dict(mean=mean, basis=basis, low=low, high=high)
+
+
+def feature_rgb(features, mean, basis, low, high):
+    projected = ((features - mean) @ basis - low) / np.maximum(high - low, 1e-8)
+    return np.uint8(np.clip(projected, 0, 1) * 255)
+
+
+def export(run_dir, fps=6):
+    root = Path(run_dir)
+    data = load_arrays(root / 'collection.npz', ['rgb', 'features', 'positions_eval'])
+    config = json.loads((root / 'episode.json').read_text())
+    if len(data['rgb']) != len(config['actions']) + 1:
+        raise ValueError('Collection must contain one initial image plus one image per action')
+
+    x = data['features'].reshape(-1, data['features'].shape[-1])[::3]
+    colors = fit_feature_colors(x)
+    np.savez(root / 'pca.npz', **colors)
 
     def color(features):
-        projected = ((features - mean) @ basis - low) / np.maximum(high - low, 1e-8)
-        return np.uint8(np.clip(projected, 0, 1) * 255)
+        return feature_rgb(features, **colors)
 
     def video_frame(rgb, features, title, caption):
         image = Image.new('RGB', (960, 592), '#f5f7fa')
