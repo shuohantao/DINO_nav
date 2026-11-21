@@ -101,12 +101,12 @@ class LocalMap:
         body = (p[:,1]>-.25)&(p[:,1]<1.05)
         return bool(np.any(body & ((p[:,0]-x)**2+(p[:,2]-z)**2 < .25**2)))
 
-def feature_loss(pred, target, mask):
+def feature_loss(pred, target, mask, coverage_weight=.4):
     coverage = float(mask.mean())
     if coverage < .35:
         return 10.0
     cosine = 1 - np.sum(normalize(pred[mask])*normalize(target[mask]),-1)
-    return float(cosine.mean() + .4*(1-coverage))
+    return float(cosine.mean() + coverage_weight*(1-coverage))
 
 def render_rgb_check(rgb,depth,pose):
     """Pixel-resolution RGB splat used by the projection check and RGB baseline."""
@@ -130,13 +130,19 @@ def render_rgb_check(rgb,depth,pose):
     return rendered.reshape(h,w,3),mask.reshape(h,w)
 
 class Planner:
-    """Deliberately receives no simulator, target pose, navmesh, or ground-truth map."""
-    def __init__(self, horizon=3):
+    """Deliberately receives no simulator, target pose, navmesh, or ground-truth map.
+
+    coverage_weight penalizes predicted views that the current observation only partly fills.
+    Every motion leaves some of its view unseen while the current view is complete, so the penalty
+    also biases the planner toward STOP; 0 compares views only on the patches they show.
+    """
+    def __init__(self, horizon=3, coverage_weight=.4):
         self.horizon = horizon
+        self.coverage_weight = coverage_weight
 
     def plan(self, local, goal):
         current,current_mask=local.render(np.zeros(3))
-        current_loss = feature_loss(current,goal,current_mask)
+        current_loss = feature_loss(current,goal,current_mask,self.coverage_weight)
         candidates = [(1.15*current_loss,('stop',))]
         # Multiple action sequences visit the same predicted pose. Predictions
         # are valid only for this observation and target.
@@ -152,7 +158,7 @@ class Planner:
                 key = tuple(pose)
                 if key not in losses:
                     pred, mask = local.render(pose)
-                    losses[key] = feature_loss(pred,goal,mask)
+                    losses[key] = feature_loss(pred,goal,mask,self.coverage_weight)
                 costs.append(losses[key])
             if len(costs)==len(seq):
                 cost = costs[-1]+.15*np.mean(costs)+.001*sum(a!='forward' for a in seq)

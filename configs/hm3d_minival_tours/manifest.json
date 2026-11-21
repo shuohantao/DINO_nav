@@ -1,0 +1,147 @@
+{
+  "description": "Collect one room-covering trajectory per Matterport3D (MP3D or HM3D) scan, then sample start/goal pairs around it at least --d-min apart by shortest navigable path.",
+  "coordinates": "Poses are [world_x, -world_z, yaw_radians, world_y]: the planar convention of configs/course_benchmark.json plus the navmesh height, which selects the floor. Other positions are Habitat world XYZ.",
+  "settings": {
+    "seed": 8803,
+    "episodes_per_scan": 50,
+    "d_min_m": 3.0,
+    "gap_min_m": 0.12,
+    "gap_max_m": 0.6,
+    "heading_offset_turns": 2,
+    "directed": true,
+    "look_around_turns": 23,
+    "waypoint_radius_m": 0.25,
+    "max_steps": 10000,
+    "exclude_labels": [
+      "Z",
+      "s",
+      "x"
+    ],
+    "cover_radius_m": 3.0
+  },
+  "scans": [
+    "00800-TEEsavR23oF",
+    "00801-HaxA7YrQdEC",
+    "00802-wcojb4TFT35",
+    "00803-k1cupFYWXJ6",
+    "00804-BHXhpBwSMLh",
+    "00805-SUHsP6z2gcJ",
+    "00806-tQ5s4ShP627",
+    "00807-rsggHU7g7dh",
+    "00808-y9hTuugGdiq",
+    "00809-Qpor2mEya8F"
+  ],
+  "skipped": {},
+  "coverage": {
+    "00800-TEEsavR23oF": {
+      "mode": "area",
+      "island_m2": 76.11,
+      "level_m2": 71.36,
+      "stops": 16,
+      "reached": 16,
+      "area_covered": 1.0,
+      "steps": 959,
+      "length_m": 60.037,
+      "episodes": 50
+    },
+    "00801-HaxA7YrQdEC": {
+      "mode": "area",
+      "island_m2": 69.22,
+      "level_m2": 65.72,
+      "stops": 21,
+      "reached": 21,
+      "area_covered": 1.0,
+      "steps": 1337,
+      "length_m": 83.31,
+      "episodes": 50
+    },
+    "00802-wcojb4TFT35": {
+      "mode": "area",
+      "island_m2": 39.94,
+      "level_m2": 38.74,
+      "stops": 7,
+      "reached": 7,
+      "area_covered": 1.0,
+      "steps": 366,
+      "length_m": 20.774,
+      "episodes": 50
+    },
+    "00803-k1cupFYWXJ6": {
+      "mode": "area",
+      "island_m2": 205.6,
+      "level_m2": 159.11,
+      "stops": 32,
+      "reached": 32,
+      "area_covered": 1.0,
+      "steps": 2027,
+      "length_m": 137.858,
+      "episodes": 50
+    },
+    "00804-BHXhpBwSMLh": {
+      "mode": "area",
+      "island_m2": 88.2,
+      "level_m2": 85.1,
+      "stops": 24,
+      "reached": 24,
+      "area_covered": 1.0,
+      "steps": 1595,
+      "length_m": 96.702,
+      "episodes": 50
+    },
+    "00805-SUHsP6z2gcJ": {
+      "mode": "area",
+      "island_m2": 104.3,
+      "level_m2": 103.1,
+      "stops": 25,
+      "reached": 25,
+      "area_covered": 1.0,
+      "steps": 1562,
+      "length_m": 94.322,
+      "episodes": 50
+    },
+    "00806-tQ5s4ShP627": {
+      "mode": "area",
+      "island_m2": 38.94,
+      "level_m2": 37.04,
+      "stops": 7,
+      "reached": 7,
+      "area_covered": 1.0,
+      "steps": 351,
+      "length_m": 19.234,
+      "episodes": 50
+    },
+    "00807-rsggHU7g7dh": {
+      "mode": "area",
+      "island_m2": 248.16,
+      "level_m2": 225.16,
+      "stops": 44,
+      "reached": 44,
+      "area_covered": 1.0,
+      "steps": 2896,
+      "length_m": 188.115,
+      "episodes": 50
+    },
+    "00808-y9hTuugGdiq": {
+      "mode": "area",
+      "island_m2": 101.0,
+      "level_m2": 95.7,
+      "stops": 24,
+      "reached": 24,
+      "area_covered": 1.0,
+      "steps": 1632,
+      "length_m": 100.574,
+      "episodes": 50
+    },
+    "00809-Qpor2mEya8F": {
+      "mode": "area",
+      "island_m2": 184.64,
+      "level_m2": 170.94,
+      "stops": 41,
+      "reached": 41,
+      "area_covered": 1.0,
+      "steps": 2797,
+      "length_m": 180.418,
+      "episodes": 50
+    }
+  }
+}

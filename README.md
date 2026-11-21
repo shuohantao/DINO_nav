@@ -215,7 +215,54 @@ episodes. On the MP3D example scan, the tour covers all 10 rooms in 544 actions
 cover 100% of each scan's level floor. Tours range from 351 to 2,896 actions
 (19–188 m), and at least five of them climb stairs between floors. In the
 tested WSL setup, collecting all 10 took under a minute and the rendered check
-took about 5 minutes. `benchmark.py` does not read this format yet.
+took about 5 minutes. That dataset is included as `configs/hm3d_minival_tours/`.
+To use it, extract the HM3D minival scans as described under
+[HM3D scans](#hm3d-scans).
+
+## Evaluating on trajectory datasets
+
+[`evaluate_trajectories.py`](evaluate_trajectories.py) runs the navigation
+methods on a dataset written by `collect_trajectories.py`. For each scan, it
+replays the trajectory with rendering and builds the DINO graph once: one node
+per view and one directed edge per recorded action. Each episode then runs
+through `benchmark.run_trial`, with the course benchmark's retrieval, routing,
+local MPC, and success test (STOP within 0.30 m and 15°).
+
+The routes are long. On HM3D minival, replaying from the start anchor to the
+goal anchor takes a median of 470 recorded actions. The course benchmark's
+single 250-action cap would fail two thirds of the episodes by construction,
+so here each trial gets the graph route plus `--local-budget` local actions
+(default 250). Besides the course metrics, each result reports SPL and, for
+scoring only, how far the retrieved start and goal nodes are from the true
+poses.
+
+Two experimental variants can run alongside the course methods. Both keep
+`graph_mpc`'s retrieval, final MPC, total budget, and success test:
+
+- **`graph_closed_mpc`** follows the route closed-loop. At each step it
+  relocalizes among the next 10 route nodes by CLS similarity and runs the
+  feature MPC toward the node 3 steps ahead. When the MPC cannot improve on the
+  current view, it takes the recorded action instead.
+- **`graph_align_mpc`** first runs the feature MPC toward the start node's view,
+  for up to 50 actions, then replays the route as `graph_mpc` does. Alignment
+  omits the planner's coverage penalty by default
+  (`--align-coverage-weight 0`).
+
+```bash
+# The full method on all 500 HM3D minival episodes.
+bash run_wsl.sh evaluate_trajectories.py --dataset configs/hm3d_minival_tours \
+  --data-dir data/scene_datasets/hm3d/minival --output outputs/hm3d_minival_eval
+
+# Compare the variants on the first 5 episodes of each scan.
+bash run_wsl.sh evaluate_trajectories.py --dataset configs/hm3d_minival_tours \
+  --data-dir data/scene_datasets/hm3d/minival --episodes-per-scan 5 \
+  --methods graph_mpc graph_closed_mpc graph_align_mpc --output outputs/hm3d_variants
+```
+
+Each episode writes one JSON file, so rerunning the same command resumes an
+interrupted run. `summary.json` gives success, SPL, final errors, terminations,
+retrieval accuracy, and planning latency for each method, overall and per scan.
+On the GPU setup above, `graph_mpc` takes about 5 s per episode.
 
 ## What the pipeline does
 
@@ -587,8 +634,12 @@ bash run_wsl.sh -m pip check
   and the 10 HM3D minival scans only. Area tours follow whatever the navmesh
   connects, including long stairwells. One minival scan spans 23 m vertically
   through a switchback stairwell. Its flat half-landings pass the level-floor
-  test, so they receive stops and endpoints. `benchmark.py` cannot yet
-  evaluate this format.
+  test, so they receive stops and endpoints.
+- On these long trajectories, the local feature MPC rarely closes the remaining
+  gap. Starts and goals lie 0.12–0.60 m off the trajectory, so the matching node
+  is usually beside or behind the robot. Forward-only 15 cm steps and 15° turns
+  with a 3-step horizon cannot reach such a target. Open-loop replay from an
+  offset start also scrapes walls and drifts metres over hundreds of actions.
 - The graph in this demo is a directed chain. Traversal replays actions open-loop,
   then invokes local MPC. It does not yet test branching routes, online graph
   relocalization, motion noise, or physical mobile-robot dynamics.
@@ -603,6 +654,8 @@ bash run_wsl.sh -m pip check
 configs/course_benchmark.json  Frozen validation and test episodes
 benchmark.py            Matched evaluation and dataset verification
 collect_trajectories.py Room- and area-covering trajectories and episode sampling across MP3D/HM3D scans
+evaluate_trajectories.py Navigation methods on trajectory datasets, plus closed-loop and alignment variants
+configs/hm3d_minival_tours/ HM3D minival trajectories and episodes
 configs/long_route.json  Reproducible pilot episode
 navigation.py           Frozen encoder, directed graph, feature renderer, MPC, Habitat backend
 run_pipeline.py         Collection and matched navigation trials

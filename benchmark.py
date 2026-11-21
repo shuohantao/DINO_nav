@@ -215,7 +215,7 @@ def prepare_episode(env, episode, encoder):
 
 
 def run_trial(env, episode, graph, goal_features, goal_descriptor, goal_position, goal_heading,
-              method, encoder, noise=None):
+              method, encoder, noise=None, local_budget=None):
     rgb, depth = env.reset(episode['start'])
     clean_rgb = rgb
     if noise is not None:
@@ -244,7 +244,10 @@ def run_trial(env, episode, graph, goal_features, goal_descriptor, goal_position
             termination = 'no_route'
         graph_latency = (perf_counter() - begin) * 1000
 
-    for index in range(0 if termination == 'no_route' else ACTION_BUDGET):
+    # Long trajectory datasets replay hundreds of recorded actions, so they can give
+    # the local controller its own budget after the route instead of one shared cap.
+    budget = ACTION_BUDGET if local_budget is None else len(route) + local_budget
+    for index in range(0 if termination == 'no_route' else budget):
         if index < len(route):
             action = route[index]
         elif method == 'graph_replay':
@@ -276,7 +279,7 @@ def run_trial(env, episode, graph, goal_features, goal_descriptor, goal_position
                 final_goal_dino_cosine_distance=image_cosine_distance,
                 final_heading_deg=heading_error, actions=len(actions), motion_actions=len(positions)-1,
                 travel_m=float(np.linalg.norm(np.diff(positions, axis=0), axis=1).sum()),
-                start_node=start_node, goal_node=goal_node, graph_actions=min(len(route), ACTION_BUDGET),
+                start_node=start_node, goal_node=goal_node, graph_actions=min(len(route), budget),
                 graph_plan_ms=graph_latency,
                 local_plan_ms=local_latencies, action_trace=actions)
 
