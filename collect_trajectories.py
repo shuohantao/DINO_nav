@@ -1,12 +1,15 @@
-"""Collect one room-covering trajectory per Matterport3D scan, then sample
-start/goal pairs around it at least --d-min apart by shortest navigable path.
+"""Collect one room-covering trajectory per Matterport3D (MP3D or HM3D) scan,
+then sample start/goal pairs around it at least --d-min apart by shortest
+navigable path.
 
 Each trajectory is a fixed F/L/R action tape from a recorded start pose, like
-the benchmark surveys, but there is one long tape per scan. It tours the most
-open walkable point of every reachable annotated room and looks around in
-place on arrival. Collection uses the navigation mesh as an oracle and does not
-render. --check replays every tape with rendering and re-verifies each episode,
-including that neither navigation image appears in the trajectory.
+the benchmark surveys, but there is one long tape per scan. With MP3D room
+annotations (.house), it tours the deepest open point of every reachable room.
+Without them, as in HM3D, it tours stops placed until all walkable floor lies
+within --cover-radius of a stop. The agent looks around in place at every stop.
+Collection uses the navigation mesh as an oracle and does not render. --check
+replays every tape with rendering and re-verifies each episode, including that
+neither navigation image appears in the trajectory.
 """
 import argparse
 from collections import defaultdict
@@ -41,6 +44,7 @@ GRID = 0.2              # m between floor samples when placing room waypoints
 MIN_ROOM_AREA = 0.2     # m^2 of reachable floor needed to make a room a tour stop
 CLEARANCE = 0.3         # m of open floor around a room stop beyond which more earns nothing
 LEVEL_TOLERANCE = 1.0   # m between a navmesh point and its room's annotated floor
+SAMPLE_AREA = 0.05      # m^2 of walkable floor per random sample when placing coverage stops
 HEADING_TURNS = 2       # endpoint heading offset in 15 degree turns, as in resample_benchmark.py
 ATTEMPTS = 500          # endpoint pairs drawn per episode before a scan is skipped
 
@@ -129,6 +133,41 @@ def room_waypoints(pathfinder, rooms):
     return waypoints
 
 
+def coverage_stops(points, clearance, distance, radius):
+    """Greedy cover: the most open uncovered sample becomes a stop until every sample is within radius."""
+    uncovered = np.ones(len(points), bool)
+    stops = []
+    while uncovered.any():
+        i = int(np.flatnonzero(uncovered)[np.argmax(clearance[uncovered])])
+        # Straight-line distance is a lower bound, so only nearby samples need a path query.
+        near = np.flatnonzero(np.linalg.norm(points - points[i], axis=1) <= radius)
+        covered = [int(j) for j in near if j == i or distance(points[i], points[j]) <= radius]
+        uncovered[covered] = False
+        stops.append((i, covered))
+    return stops
+
+
+def area_stops(env, radius):
+    """Coverage stops on the level floor of the largest navmesh island, for scans without room annotations.
+
+    Stairs and ramps are left out, so the tour passes through them between floors without stopping.
+    Returns the samples, the stops with the samples each covers, the island area, and the level area.
+    """
+    pathfinder = env.sim.pathfinder
+    if not pathfinder.num_islands:
+        return np.zeros((0, 3)), [], 0.0, 0.0
+    main = max(range(pathfinder.num_islands), key=pathfinder.island_area)
+    area = pathfinder.island_area(main)
+    pathfinder.seed(0)  # Area-uniform samples, reproducible per scan.
+    points = [pathfinder.get_random_navigable_point(island_index=main) for _ in range(math.ceil(area / SAMPLE_AREA))]
+    points = np.array([p for p in np.array(points, dtype=float) if np.isfinite(p).all()])
+    level = np.array([on_level_floor(pathfinder, p) for p in points], bool)
+    level_area = area * level.mean() if len(points) else 0.0
+    points = points[level]
+    clearance = np.array([pathfinder.distance_to_closest_obstacle(p, 3.0) for p in points])
+    return points, coverage_stops(points, clearance, lambda a, b: geodesic(env, a, b), radius), area, level_area
+
+
 def tour_order(distances):
     """Short open path through every stop: nearest neighbour from each start, then 2-opt."""
     n = len(distances)
@@ -170,7 +209,7 @@ def initial_yaw(env, start, target):
 
 
 def drive(env, waypoints, args):
-    """Follow geodesics between room stops, turning in place on arrival. Agent motion only, no rendering."""
+    """Follow geodesics between tour stops, turning in place on arrival. Agent motion only, no rendering."""
     from habitat_sim.errors import GreedyFollowerError
     from habitat_sim.nav import GreedyGeodesicFollower
 
@@ -211,6 +250,16 @@ def drive(env, waypoints, args):
     return start, ''.join(actions), np.array(positions), np.array(headings), reached
 
 
+def on_level_floor(pathfinder, point, reach=0.3, rise=0.1):
+    """False on stairs and ramps, where the navmesh height changes nearby. Walls in a direction are skipped."""
+    for dx, dz in ((reach, 0), (-reach, 0), (0, reach), (0, -reach)):
+        q = np.array(pathfinder.snap_point(point + np.array([dx, 0, dz])), dtype=float)
+        if (np.isfinite(q).all() and math.hypot(q[0] - point[0] - dx, q[2] - point[2] - dz) < .05
+                and abs(q[1] - point[1]) > rise):
+            return False
+    return True
+
+
 def sample_endpoint(env, positions, headings, moving, rooms, args, rng):
     """Offset a random trajectory waypoint; walkable distance to the whole trajectory stays in the gap bounds."""
     pathfinder = env.sim.pathfinder
@@ -224,10 +273,10 @@ def sample_endpoint(env, positions, headings, moving, rooms, args, rng):
         # Same expression as HabitatRoom.reset, so the stored pose reproduces this point.
         point = np.array(pathfinder.snap_point(np.array([x, height, -minus_z])), dtype=float)
         if (not np.isfinite(point).all() or math.hypot(point[0] - x, point[2] + minus_z) > .025
-                or abs(point[1] - height) > .25):
+                or abs(point[1] - height) > .25 or not on_level_floor(pathfinder, point)):
             continue
-        room = room_at(rooms, point)
-        if room is None:
+        room = None if rooms is None else room_at(rooms, point)
+        if rooms is not None and room is None:
             continue
         anchor, gap = nearest_survey_anchor(env, positions, point)
         if anchor is None or not args.gap_min <= gap <= args.gap_max:
@@ -259,12 +308,13 @@ def sample_episodes(env, scan, positions, headings, arc, rooms, args, rng):
     for index in range(args.episodes_per_scan):
         start, goal, distance = sample_pair(env, positions, headings, moving, rooms, args, rng)
         s, g = start['anchor'], goal['anchor']
+        episode = dict(id=f'{scan}-{index:03d}', start=start['pose'], goal=goal['pose'], start_anchor=s, goal_anchor=g)
+        if rooms is not None:
+            episode.update(start_room=start['room'].region, goal_room=goal['room'].region,
+                           start_label=LABELS.get(start['room'].label, start['room'].label),
+                           goal_label=LABELS.get(goal['room'].label, goal['room'].label))
         episodes.append(dict(
-            id=f'{scan}-{index:03d}', start=start['pose'], goal=goal['pose'], start_anchor=s, goal_anchor=g,
-            start_room=start['room'].region, goal_room=goal['room'].region,
-            start_label=LABELS.get(start['room'].label, start['room'].label),
-            goal_label=LABELS.get(goal['room'].label, goal['room'].label),
-            start_gap_m=round(start['gap'], 5), goal_gap_m=round(goal['gap'], 5),
+            **episode, start_gap_m=round(start['gap'], 5), goal_gap_m=round(goal['gap'], 5),
             geodesic_m=round(distance, 5), straight_line_m=round(float(np.linalg.norm(start['point'] - goal['point'])), 5),
             along_trajectory_m=round(float(abs(arc[g] - arc[s])), 5),
             start_progress=round(float(arc[s] / arc[-1]), 5), goal_progress=round(float(arc[g] / arc[-1]), 5),
@@ -273,51 +323,81 @@ def sample_episodes(env, scan, positions, headings, arc, rooms, args, rng):
 
 
 def open_scan(args, scan):
-    return HabitatRoom(args.data_dir / scan / f'{scan}.glb', 0.0, args.dataset_config)
+    mesh = args.meshes[scan]
+    # HM3D's .basis.glb meshes are already y-up; MP3D meshes are z-up and need the dataset config.
+    if args.dataset_config is None and not mesh.name.endswith('.basis.glb'):
+        raise SystemExit(f'{args.data_dir / "mp3d.scene_dataset_config.json"} is missing. Copy '
+                         'data/mp3d_example/mp3d.scene_dataset_config.json to the folder that holds the scans.')
+    return HabitatRoom(mesh, 0.0, args.dataset_config)
+
+
+def rounded(point):
+    return [round(float(v), 5) for v in point]
 
 
 def collect_scan(args, scan):
-    house = args.data_dir / scan / f'{scan}.house'
-    if not house.is_file():
-        raise SkipScan('missing .house room annotations')
-    rooms = read_rooms(house)
-    targets = [room for room in rooms if room.label not in args.exclude_labels]
+    house = args.meshes[scan].parent / f'{scan}.house'
+    rooms = read_rooms(house) if house.is_file() else None
+    targets = None if rooms is None else [room for room in rooms if room.label not in args.exclude_labels]
     env = open_scan(args, scan)
     try:
-        waypoints = room_waypoints(env.sim.pathfinder, targets)
+        if rooms is None:
+            samples, cover, island_area, level_area = area_stops(env, args.cover_radius)
+            waypoints = {k: samples[i] for k, (i, _) in enumerate(cover)}
+        else:
+            waypoints = room_waypoints(env.sim.pathfinder, targets)
         if not waypoints:
-            raise SkipScan('no reachable room floor')
-        regions = list(waypoints)
-        points = [waypoints[region] for region in regions]
+            raise SkipScan('no reachable floor')
+        keys = list(waypoints)
+        points = [waypoints[key] for key in keys]
         distances = np.array([[geodesic(env, a, b) if a is not b else 0.0 for b in points] for a in points])
         distances = np.where(np.isfinite(distances), distances, 1e6)
-        order = [regions[i] for i in tour_order((distances + distances.T) / 2)]
-        start, actions, positions, headings, reached = drive(env, [waypoints[r] for r in order], args)
+        order = [keys[i] for i in tour_order((distances + distances.T) / 2)]
+        start, actions, positions, headings, reached = drive(env, [waypoints[k] for k in order], args)
         arc = survey_arclength(env, positions)
         rng = np.random.default_rng([args.seed, zlib.crc32(scan.encode())])
         episodes = sample_episodes(env, scan, positions, headings, arc, targets, args, rng)
     finally:
         env.close()
 
-    rows = []
-    for room in rooms:
-        row = dict(region=room.region, label=LABELS.get(room.label, room.label), level=room.level)
-        if room.label in args.exclude_labels:
-            row['status'] = 'excluded'
-        elif room.region not in waypoints:
-            row['status'] = 'unreachable'
-        else:
-            k = order.index(room.region)
-            row.update(status='covered' if room.contains(positions).any() else 'missed', tour_index=k,
-                       waypoint=[round(float(v), 5) for v in waypoints[room.region]], waypoint_reached=reached[k])
-        rows.append(row)
-    status = [row['status'] for row in rows if row['status'] != 'excluded']
-    summary = dict(rooms=len(status), covered=status.count('covered'), missed=status.count('missed'),
-                   unreachable=status.count('unreachable'), steps=len(actions),
-                   length_m=round(float(arc[-1]), 3), episodes=len(episodes))
+    progress = dict(steps=len(actions), length_m=round(float(arc[-1]), 3), episodes=len(episodes))
+    if rooms is None:
+        tour = {key: k for k, key in enumerate(order)}
+        rows = [dict(tour_index=tour[k], waypoint=rounded(waypoints[k]), reached=reached[tour[k]], samples=len(covered))
+                for k, (_, covered) in enumerate(cover)]
+        seen = set().union(*(covered for k, (_, covered) in enumerate(cover) if reached[tour[k]]))
+        summary = dict(mode='area', island_m2=round(island_area, 2), level_m2=round(level_area, 2), stops=len(rows),
+                       reached=sum(row['reached'] for row in rows),
+                       area_covered=round(len(seen) / len(samples), 4), **progress)
+    else:
+        rows = []
+        for room in rooms:
+            row = dict(region=room.region, label=LABELS.get(room.label, room.label), level=room.level)
+            if room.label in args.exclude_labels:
+                row['status'] = 'excluded'
+            elif room.region not in waypoints:
+                row['status'] = 'unreachable'
+            else:
+                k = order.index(room.region)
+                row.update(status='covered' if room.contains(positions).any() else 'missed', tour_index=k,
+                           waypoint=rounded(waypoints[room.region]), waypoint_reached=reached[k])
+            rows.append(row)
+        status = [row['status'] for row in rows if row['status'] != 'excluded']
+        summary = dict(mode='rooms', rooms=len(status), covered=status.count('covered'),
+                       missed=status.count('missed'), unreachable=status.count('unreachable'), **progress)
     trajectory = dict(start=start, actions=actions, steps=len(actions), length_m=round(float(arc[-1]), 5),
                       end_position=[round(float(v), 6) for v in positions[-1]])
-    return dict(scan=scan, coordinates=COORDINATES, coverage=summary, trajectory=trajectory), rows, episodes
+    header = dict(scan=scan, coordinates=COORDINATES, coverage=summary, trajectory=trajectory)
+    return header, {'stops' if rooms is None else 'rooms': rows}, episodes
+
+
+def describe(coverage):
+    if coverage['mode'] == 'area':
+        text = (f"{coverage['reached']}/{coverage['stops']} stops reached, {100 * coverage['area_covered']:.0f}% "
+                f"of {coverage['level_m2']:.0f} m2 level floor within the cover radius")
+    else:
+        text = f"{coverage['covered']}/{coverage['rooms']} rooms covered ({coverage['unreachable']} unreachable)"
+    return f"{text}, {coverage['steps']} actions, {coverage['length_m']:.1f} m, {coverage['episodes']} episodes"
 
 
 def dump(path, header, **lists):
@@ -330,13 +410,23 @@ def dump(path, header, **lists):
         stream.write(text + '\n}\n')
 
 
+def scene_mesh(folder):
+    """MP3D stores <scan>/<scan>.glb; HM3D stores <nnnnn-scene>/<scene>.basis.glb."""
+    mp3d = folder / f'{folder.name}.glb'
+    if mp3d.is_file():
+        return mp3d
+    hm3d = list(folder.glob('*.basis.glb'))
+    return hm3d[0] if len(hm3d) == 1 else None
+
+
 def available_scans(data_dir):
-    return sorted(p.parent.name for p in data_dir.glob('*/*.glb') if p.stem == p.parent.name)
+    folders = sorted(p for p in data_dir.iterdir() if p.is_dir()) if data_dir.is_dir() else []
+    return {folder.name: mesh for folder in folders if (mesh := scene_mesh(folder))}
 
 
 def collect(args):
-    found = available_scans(args.data_dir)
-    candidates = args.scans or found
+    found = args.meshes
+    candidates = args.scans or list(found)
     missing = sorted(set(candidates) - set(found))
     if missing:
         raise SystemExit(f'Scans not found under {args.data_dir}: {missing}')
@@ -353,21 +443,20 @@ def collect(args):
             break
         print(f'{scan}: collecting', flush=True)
         try:
-            header, rooms, episodes = collect_scan(args, scan)
+            header, stops, episodes = collect_scan(args, scan)
         except SkipScan as reason:
             print(f'{scan}: skipped, {reason}', flush=True)
             skipped[scan] = str(reason)
             continue
-        dump(args.output / f'{scan}.json', header, rooms=rooms, episodes=episodes)
+        dump(args.output / f'{scan}.json', header, **stops, episodes=episodes)
         collected.append(scan)
-        coverage[scan] = c = header['coverage']
-        print(f"{scan}: {c['covered']}/{c['rooms']} rooms covered ({c['unreachable']} unreachable), "
-              f"{c['steps']} actions, {c['length_m']:.1f} m, {c['episodes']} episodes", flush=True)
+        coverage[scan] = header['coverage']
+        print(f'{scan}: {describe(header["coverage"])}', flush=True)
     settings = dict(seed=args.seed, episodes_per_scan=args.episodes_per_scan, d_min_m=args.d_min,
                     gap_min_m=args.gap_min, gap_max_m=args.gap_max, heading_offset_turns=HEADING_TURNS,
                     directed=args.directed, look_around_turns=args.look_around_turns,
                     waypoint_radius_m=args.waypoint_radius, max_steps=args.max_steps,
-                    exclude_labels=sorted(args.exclude_labels))
+                    exclude_labels=sorted(args.exclude_labels), cover_radius_m=args.cover_radius)
     manifest = dict(description=__doc__.split('\n\n')[0].replace('\n', ' '), coordinates=COORDINATES,
                     settings=settings, scans=collected, skipped=skipped, coverage=coverage)
     with (args.output / 'manifest.json').open('x', encoding='utf-8') as stream:
@@ -435,9 +524,10 @@ def parse_args():
     mode.add_argument('--output', type=Path, help='Fresh directory for per-scan JSON files and manifest.json')
     mode.add_argument('--check', type=Path, metavar='DIR', help='Verify a collected directory instead')
     parser.add_argument('--data-dir', type=Path, default=ROOT / 'data/mp3d_example',
-                        help='Folder of <scan>/<scan>.glb (default: the public example scan)')
+                        help='Folder of MP3D <scan>/<scan>.glb or HM3D <nnnnn-scene>/<scene>.basis.glb '
+                             '(default: the public MP3D example scan)')
     parser.add_argument('--dataset-config', type=Path,
-                        help='Default: <data-dir>/mp3d.scene_dataset_config.json')
+                        help='Default: <data-dir>/mp3d.scene_dataset_config.json if present (required for MP3D)')
     parser.add_argument('--num-scans', type=int, help='Number of scans to collect (default: all found)')
     parser.add_argument('--scans', nargs='+', help='Candidate scan IDs, in order (default: all, sorted)')
     parser.add_argument('--episodes-per-scan', type=int, default=50)
@@ -448,18 +538,25 @@ def parse_args():
                         help='Allow the goal to precede the start on the trajectory')
     parser.add_argument('--seed', type=int, default=8803)
     parser.add_argument('--look-around-turns', type=int, default=round(2 * math.pi / TURN) - 1,
-                        help='Right turns on reaching each room (default: a full view, 23)')
-    parser.add_argument('--waypoint-radius', type=float, default=0.25, help='Arrival radius at room stops in m')
+                        help='Right turns on reaching each stop (default: a full view, 23)')
+    parser.add_argument('--waypoint-radius', type=float, default=0.25, help='Arrival radius at tour stops in m')
     parser.add_argument('--max-steps', type=int, default=10000, help='Action cap per trajectory')
     parser.add_argument('--exclude-labels', nargs='*', default=['s', 'x', 'Z'],
                         help='MP3D region codes left out of the tour and endpoints (default: stairs, outdoor, junk)')
+    parser.add_argument('--cover-radius', type=float, default=3.0,
+                        help='Scans without room annotations: walkable floor within this geodesic distance '
+                             'of a stop counts as covered, in m')
     args = parser.parse_args()
-    args.dataset_config = args.dataset_config or args.data_dir / 'mp3d.scene_dataset_config.json'
-    if not args.dataset_config.is_file():
-        parser.error(f'{args.dataset_config} is missing. Copy data/mp3d_example/mp3d.scene_dataset_config.json '
-                     'to the folder that holds the scan directories.')
+    if args.dataset_config is None:
+        default = args.data_dir / 'mp3d.scene_dataset_config.json'
+        args.dataset_config = default if default.is_file() else None
+    elif not args.dataset_config.is_file():
+        parser.error(f'{args.dataset_config} does not exist')
+    args.meshes = available_scans(args.data_dir)
     if args.num_scans is not None and args.num_scans < 1 or args.episodes_per_scan < 1:
         parser.error('--num-scans and --episodes-per-scan must be positive')
+    if args.cover_radius <= 0:
+        parser.error('--cover-radius must be positive')
     if not 0 < args.gap_min <= args.gap_max:
         parser.error('Require 0 < --gap-min <= --gap-max; a zero gap would put endpoint images in the trajectory')
     if args.d_min < 0 or args.max_steps < 1 or args.look_around_turns < 0:

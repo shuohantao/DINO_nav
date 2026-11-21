@@ -14,8 +14,9 @@ start/goal pairs around each one.
 
 No checkpoints, scene files, or generated results are included in this repository.
 The commands below download the public assets and reproduce the complete pipeline.
-Scans beyond the public example require Matterport3D access; see
-[More Matterport3D scans](#more-matterport3d-scans).
+More scans come from Matterport3D (MP3D), which requires an approved access
+request ([More Matterport3D scans](#more-matterport3d-scans)), or from HM3D,
+which requires only a free Matterport account ([HM3D scans](#hm3d-scans)).
 
 ## Course benchmark
 
@@ -125,36 +126,50 @@ one depth scale and one feature-color projection fitted on validation surveys.
 ## Room-covering trajectories across scans
 
 [`collect_trajectories.py`](collect_trajectories.py) builds a second kind of
-dataset. Instead of one short survey per episode, each scan gets **one long
-trajectory that visits every reachable room**. Many start/goal pairs are then
-drawn around that trajectory.
+dataset from MP3D or HM3D scans. Instead of one short survey per episode, each
+scan gets **one long trajectory that covers its reachable floor**. Many
+start/goal pairs are then drawn around that trajectory.
 
-**Trajectory.** Rooms are the annotated regions in each scan's `.house` file.
-Stairs, outdoor areas, and junk regions are left out by default
-(`--exclude-labels`). For each room, the collector samples walkable floor
-inside the room outline every 0.2 m. It selects a stop deep inside the room,
-favoring distance from the outline and discounting points with less than
-0.3 m of open floor around them. It keeps the navmesh island that reaches the
-most rooms. The stops form a short open tour, found by trying nearest
-neighbor from every start, then 2-opt. Habitat's greedy geodesic follower
-drives the tour with the benchmark's 15 cm and 15° actions. On reaching each
-stop, the agent turns right 23 times for a full view. The result is stored
-like the surveys: a start pose and an `F`/`L`/`R` tape. Collection is
-deterministic and does not depend on `--seed`. Each room is reported as
-`covered` (the trajectory entered its outline), `missed`, `unreachable` (no
-walkable floor on the chosen island, such as a floor without navigable
-stairs), or `excluded`.
+**Trajectory.** The collector chooses a set of stops and orders them into a
+short open tour, found by trying nearest neighbor from every start, then
+2-opt. Habitat's greedy geodesic follower drives the tour with the
+benchmark's 15 cm and 15° actions. On reaching each stop, the agent turns
+right 23 times for a full view. The tour climbs stairs when the navmesh
+connects floors. The result is stored like the surveys: a start pose and an
+`F`/`L`/`R` tape. Collection is deterministic and does not depend on
+`--seed`. Stops are chosen in one of two ways:
+
+- **Room tour, for scans with a `.house` file (MP3D).** Rooms are the
+  annotated regions in that file. Stairs, outdoor areas, and junk regions are
+  left out by default (`--exclude-labels`). For each room, the collector
+  samples walkable floor inside the room outline every 0.2 m. It selects a
+  stop deep inside the room, favoring distance from the outline and
+  discounting points with less than 0.3 m of open floor around them. It keeps
+  the navmesh island that reaches the most rooms. Each room is reported as
+  `covered` (the trajectory entered its outline), `missed`, `unreachable` (no
+  walkable floor on the chosen island, such as a floor without navigable
+  stairs), or `excluded`.
+- **Area tour, for scans without one (HM3D).** HM3D has no room outlines.
+  The collector draws one random walkable point per 0.05 m² of the largest
+  navmesh island and keeps the points on level floor (defined under
+  Episodes). Stair flights and ramps are therefore walked between floors but
+  never stopped on. The most open uncovered point becomes a stop, and every
+  point within `--cover-radius` (default 3 m) of it by walking distance counts
+  as covered. This repeats until every point is covered. The report gives the
+  stops reached and the fraction of the level floor that reached stops cover.
 
 **Episodes.** Each endpoint lies 0.12–0.60 m by walking distance from its
-nearest trajectory waypoint (`--gap-min`, `--gap-max`) and inside an included
-room. Its heading is within 30° of that waypoint's heading, the same rule as
-`resample_benchmark.py`. A pair is accepted when the shortest navigable path
-from start to goal is at least `--d-min` (default 3 m). By default the start
-anchor precedes the goal anchor, because the graph methods replay a directed
-chain; `--undirected` drops that requirement. Each scan's random stream
-depends only on `--seed` and the scan ID, so adding scans leaves the other
-scans' episodes unchanged. A scan is skipped and replaced by the next
-candidate if it lacks room annotations, reachable rooms, or
+nearest trajectory waypoint (`--gap-min`, `--gap-max`). It must be on level
+floor, meaning the navmesh rises or falls less than 10 cm within 30 cm, which
+keeps endpoints off stairs and ramps. On a room tour it must also lie inside an
+included room. Its heading is within 30° of the waypoint's heading, the same
+rule as `resample_benchmark.py`. A pair is accepted when the shortest
+navigable path from start to goal is at least `--d-min` (default 3 m). By
+default the start anchor precedes the goal anchor, because the graph methods
+replay a directed chain; `--undirected` drops that requirement. Each scan's
+random stream depends only on `--seed` and the scan ID, so adding scans leaves
+the other scans' episodes unchanged. A scan is skipped and replaced by the
+next candidate if it has no reachable floor or fewer than
 `--episodes-per-scan` valid pairs.
 
 Poses are `[world_x, -world_z, yaw_radians, world_y]`. The fourth value
@@ -162,8 +177,10 @@ selects the floor in multi-storey scans; `HabitatRoom.reset` accepts both
 pose forms.
 
 Without `--data-dir`, the collector uses the one public example scan. For
-more scans, first follow [More Matterport3D scans](#more-matterport3d-scans).
-The commands below assume the scans are in `data/scene_datasets/mp3d/`.
+more scans, first follow [More Matterport3D scans](#more-matterport3d-scans)
+or [HM3D scans](#hm3d-scans). `--data-dir` names the folder that directly
+holds the scan folders. MP3D scans are `<scan>/<scan>.glb`, and HM3D scans are
+`00800-TEEsavR23oF/TEEsavR23oF.basis.glb`; the folder name is the scan ID.
 `--num-scans` sets how many scans to collect and defaults to every scan found.
 Each trajectory is capped at `--max-steps` actions (default 10,000). Run
 `bash run_wsl.sh collect_trajectories.py --help` for every option.
@@ -171,6 +188,12 @@ Each trajectory is capped at `--max-steps` actions (default 10,000). Run
 ```bash
 # Example scan only: one trajectory and 50 episodes.
 bash run_wsl.sh collect_trajectories.py --output outputs/tours_example
+
+# All 10 HM3D minival scans, then the rendered check.
+bash run_wsl.sh collect_trajectories.py --data-dir data/scene_datasets/hm3d/minival \
+  --output configs/hm3d_minival_tours
+bash run_wsl.sh collect_trajectories.py --data-dir data/scene_datasets/hm3d/minival \
+  --check configs/hm3d_minival_tours
 
 # The first 20 scans in sorted order, 100 episodes each, at least 5 m apart.
 bash run_wsl.sh collect_trajectories.py --data-dir data/scene_datasets/mp3d \
@@ -186,8 +209,13 @@ bash run_wsl.sh collect_trajectories.py --data-dir data/scene_datasets/mp3d --ch
 
 The output folder holds `manifest.json`, with settings, collected and skipped
 scans, and coverage. It also holds one `<scan>.json` per scan, with the
-trajectory, room table, and episodes. On the example scan, the tour covers all
-10 rooms in 544 actions (32.0 m). `benchmark.py` does not read this format yet.
+trajectory, a room table (room tours) or stop table (area tours), and the
+episodes. On the MP3D example scan, the tour covers all 10 rooms in 544 actions
+(32.0 m). On the 10 HM3D minival scans, every stop was reached and the stops
+cover 100% of each scan's level floor. Tours range from 351 to 2,896 actions
+(19–188 m), and at least five of them climb stairs between floors. In the
+tested WSL setup, collecting all 10 took under a minute and the rendered check
+took about 5 minutes. `benchmark.py` does not read this format yet.
 
 ## What the pipeline does
 
@@ -358,6 +386,73 @@ repository can download them. Getting them takes five steps.
 `data/mp3d_example/`, where the demo and benchmark expect it. The scan
 `17DRP5sb8fy` therefore appears in both folders.
 
+### HM3D scans
+
+HM3D (Habitat-Matterport 3D) contains 1,000 scans from the same Matterport
+capture system. Access is self-service. Sign in to a free Matterport account
+and accept the academic-use agreement. You are then sent to the
+[HM3D download page](https://github.com/matterport/habitat-matterport-3dresearch).
+Its links work only in a browser signed in to that account. The example
+archives stored in that repository are the only part that downloads without
+an account.
+
+For the trajectory collector, you need the **habitat** format of a split:
+compressed `.basis.glb` meshes with their navmeshes. You can skip the `glb`
+archives, which hold the same meshes with uncompressed textures for other
+tools, and the semantic archives, which this repository does not use.
+
+| Split | Habitat archive | Size |
+|---|---|---:|
+| minival (10 scenes) | `hm3d-minival-habitat-v0.2.tar` | 390 MB |
+| val | `hm3d-val-habitat-v0.2.tar` | 3.3 GB |
+| train | `hm3d-train-habitat-v0.2.tar` | 27 GB |
+
+The archive can be anywhere, whether you downloaded it yourself or received
+a copy. From the repository root, extract it into a folder named after its
+split. Under WSL, a file on the Windows desktop is at
+`/mnt/c/Users/<name>/Desktop/`.
+
+```bash
+mkdir -p data/scene_datasets/hm3d/minival
+tar -xf /path/to/hm3d-minival-habitat-v0.2.tar -C data/scene_datasets/hm3d/minival
+```
+
+The archive's top level holds one folder per scan, so this produces the
+layout the collector expects:
+
+```text
+data/scene_datasets/hm3d/minival/
+  00800-TEEsavR23oF/
+    TEEsavR23oF.basis.glb
+    TEEsavR23oF.basis.navmesh
+  ...
+```
+
+Git ignores `data/` and `*.tar`, so neither the archive nor the extracted
+scans can be committed by accident. The trajectories and episodes refer to
+scans by folder name and replay against these exact navmeshes. Use the v0.2
+habitat archive with Habitat-Sim 0.3.3, and run `--check` to confirm that a
+shared trajectory dataset reproduces on your copy. Matterport's academic-use
+terms govern the scans. Check them before passing an archive on; each person
+can also download it with their own free account.
+
+To download from the command line instead, create a Matterport API token at
+`my.matterport.com/settings/account/devtools`. Habitat's downloader takes the
+token ID and secret as the username and password. It fetches the habitat
+archive, the dataset config, and the semantic files, and places them under
+`data/scene_datasets/hm3d/`:
+
+```bash
+bash run_wsl.sh -m habitat_sim.utils.datasets_download \
+  --username <token-id> --password <token-secret> \
+  --uids hm3d_minival_v0.2 --data-path data/
+```
+
+Point `--data-dir` at the split folder. HM3D meshes are already y-up, and
+Habitat finds each navmesh next to its mesh, so no dataset config is needed.
+Habitat logs an `SSD Load Failure` error for each scene because the semantic
+descriptor is not in the habitat archive. This is harmless here.
+
 ## 3. Download the DINO checkpoint
 
 ```bash
@@ -488,9 +583,12 @@ bash run_wsl.sh -m pip check
   uses point splatting, not optimized Gaussian splatting or a learned dynamics model.
 - Metric RGB-D, calibrated planar actions, and a static scene are assumed.
 - Data collection is navmesh-guided; autonomous exploration is not implemented.
-- Room-covering trajectories have been collected only on the public example
-  scan, which has one floor. Tours that climb stairs between floors are
-  untested, and `benchmark.py` cannot yet evaluate that format.
+- Room-covering trajectories have been collected on the public MP3D example
+  and the 10 HM3D minival scans only. Area tours follow whatever the navmesh
+  connects, including long stairwells. One minival scan spans 23 m vertically
+  through a switchback stairwell. Its flat half-landings pass the level-floor
+  test, so they receive stops and endpoints. `benchmark.py` cannot yet
+  evaluate this format.
 - The graph in this demo is a directed chain. Traversal replays actions open-loop,
   then invokes local MPC. It does not yet test branching routes, online graph
   relocalization, motion noise, or physical mobile-robot dynamics.
@@ -504,7 +602,7 @@ bash run_wsl.sh -m pip check
 ```text
 configs/course_benchmark.json  Frozen validation and test episodes
 benchmark.py            Matched evaluation and dataset verification
-collect_trajectories.py Room-covering trajectories and episode sampling across MP3D scans
+collect_trajectories.py Room- and area-covering trajectories and episode sampling across MP3D/HM3D scans
 configs/long_route.json  Reproducible pilot episode
 navigation.py           Frozen encoder, directed graph, feature renderer, MPC, Habitat backend
 run_pipeline.py         Collection and matched navigation trials
@@ -528,6 +626,7 @@ remain governed by their upstream licenses and dataset terms.
 ## Upstream sources
 
 - [Matterport3D dataset and Terms of Use](https://github.com/niessner/Matterport)
+- [HM3D download page](https://github.com/matterport/habitat-matterport-3dresearch)
 - [Habitat-Sim Matterport3D download notes](https://github.com/facebookresearch/habitat-sim/blob/main/DATASETS.md)
 - [DINOv2 source and pretrained models](https://github.com/facebookresearch/dinov2)
 - [Habitat-Sim v0.3.3 installation instructions](https://github.com/facebookresearch/habitat-sim/tree/v0.3.3)

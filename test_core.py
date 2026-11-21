@@ -119,6 +119,13 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(sorted(order), list(range(6)))
         self.assertEqual(sum(distances[a, b] for a, b in zip(order, order[1:])), 9.)
 
+    def test_coverage_stops_start_in_open_space_and_cover_every_sample(self):
+        points = np.c_[np.arange(11.), np.zeros(11), np.zeros(11)]
+        clearance = np.array([0, 1, 2, 3, 4, 5, 4, 3, 2, 1, 0.])
+        stops = tours.coverage_stops(points, clearance, lambda a, b: float(np.linalg.norm(a - b)), 3.)
+        self.assertEqual([i for i, _ in stops], [5, 1, 9])
+        self.assertEqual(sorted(set().union(*(covered for _, covered in stops))), list(range(11)))
+
     def test_pairs_follow_the_directed_tape_and_minimum_geodesic(self):
         draws = [dict(anchor=a, point=np.array([x, 0., 0.])) for a, x in [(5, 0.), (2, 1.), (9, 4.), (3, 0.)]]
         with patch.object(tours, 'sample_endpoint', side_effect=draws), patch.object(
