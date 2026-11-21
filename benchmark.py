@@ -157,8 +157,12 @@ def run_trial(env, episode, graph, goal_features, goal_descriptor, goal_position
 
     position_error = float(np.linalg.norm(positions[-1] - goal_position))
     heading_error = abs(math.degrees(math.remainder(env.heading() - goal_heading, 2 * math.pi)))
+    _, final_descriptor = encoder(rgb)
+    # DINO returns unit-normalized CLS descriptors. Clamp roundoff before subtraction.
+    image_cosine_distance = 1.0 - float(np.clip(final_descriptor @ goal_descriptor, -1.0, 1.0))
     success = termination == 'stop' and position_error <= .30 + 1e-6 and heading_error <= 15 + 1e-4
     return dict(method=method, success=success, termination=termination, final_position_m=position_error,
+                final_goal_dino_cosine_distance=image_cosine_distance,
                 final_heading_deg=heading_error, actions=len(actions), motion_actions=len(positions)-1,
                 travel_m=float(np.linalg.norm(np.diff(positions, axis=0), axis=1).sum()),
                 start_node=start_node, goal_node=goal_node, graph_actions=min(len(route), ACTION_BUDGET),
