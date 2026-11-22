@@ -24,7 +24,8 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from benchmark import ACTIONS, HORIZON, METHODS, ROOT, run_trial
+from benchmark import (ACTIONS, DEPTH_EDGE_SPREAD_PX, DEPTH_EDGE_THRESHOLD_M, HORIZON,
+                       METHODS, PERTURBATIONS, ROOT, TrialObservations, load_perturbations, run_trial)
 from collect_trajectories import available_scans, open_scan
 from navigation import Dino, Graph, LocalMap, Planner
 
@@ -61,13 +62,14 @@ def build_graph(env, trajectory, encoder, keep_features=False):
 
 
 def aligned_trial(env, episode, graph, goal_features, goal_descriptor, goal_position, goal_heading,
-                  encoder, local_budget, align_coverage_weight=0.0):
+                  encoder, local_budget, align_coverage_weight=0.0, noise=None):
     """graph_mpc plus a first phase that servos to the start node's view, so the replay starts on the graph.
 
     Alignment uses its own planner, by default without the coverage penalty that otherwise makes small
     corrective moves lose to STOP. The final goal-image MPC is unchanged.
     """
-    rgb, depth = env.reset(episode['start'])
+    observations = TrialObservations(env, episode['id'], episode['start'], noise)
+    rgb, depth = observations.rgb, observations.depth
     positions, actions, local_latencies = [env.position()], [], []
     planner = Planner(HORIZON)
     aligner = Planner(HORIZON, coverage_weight=align_coverage_weight)
@@ -109,12 +111,12 @@ def aligned_trial(env, episode, graph, goal_features, goal_descriptor, goal_posi
         if action == 'stop':
             termination = 'stop'
             break
-        rgb, depth = env.step(action)
+        rgb, depth = observations.step(action)
         positions.append(env.position())
 
     position_error = float(np.linalg.norm(positions[-1] - goal_position))
     heading_error = abs(math.degrees(math.remainder(env.heading() - goal_heading, 2 * math.pi)))
-    _, final_descriptor = encoder(rgb)
+    _, final_descriptor = encoder(observations.clean_rgb)
     success = termination == 'stop' and position_error <= .30 + 1e-6 and heading_error <= 15 + 1e-4
     return dict(method=ALIGNED, success=success, termination=termination, final_position_m=position_error,
                 final_goal_dino_cosine_distance=1.0 - float(np.clip(final_descriptor @ goal_descriptor, -1, 1)),
@@ -127,9 +129,10 @@ def aligned_trial(env, episode, graph, goal_features, goal_descriptor, goal_posi
 
 
 def closed_loop_trial(env, episode, graph, goal_features, goal_descriptor, goal_position, goal_heading,
-                      encoder, local_budget):
+                      encoder, local_budget, noise=None):
     """Same retrieval, route, final MPC, budget, and success test as graph_mpc; closed-loop route following."""
-    rgb, depth = env.reset(episode['start'])
+    observations = TrialObservations(env, episode['id'], episode['start'], noise)
+    rgb, depth = observations.rgb, observations.depth
     positions, actions, local_latencies = [env.position()], [], []
     planner = Planner(HORIZON)
     begin = perf_counter()
@@ -175,12 +178,12 @@ def closed_loop_trial(env, episode, graph, goal_features, goal_descriptor, goal_
         if action == 'stop':
             termination = 'stop'
             break
-        rgb, depth = env.step(action)
+        rgb, depth = observations.step(action)
         positions.append(env.position())
 
     position_error = float(np.linalg.norm(positions[-1] - goal_position))
     heading_error = abs(math.degrees(math.remainder(env.heading() - goal_heading, 2 * math.pi)))
-    _, final_descriptor = encoder(rgb)
+    _, final_descriptor = encoder(observations.clean_rgb)
     success = termination == 'stop' and position_error <= .30 + 1e-6 and heading_error <= 15 + 1e-4
     return dict(method=CLOSED_LOOP, success=success, termination=termination, final_position_m=position_error,
                 final_goal_dino_cosine_distance=1.0 - float(np.clip(final_descriptor @ goal_descriptor, -1, 1)),
@@ -205,35 +208,45 @@ def evaluate_scan(env, record, encoder, args, folder):
         goal_features, goal_descriptor = encoder(goal_rgb)
         env.reset(episode['start'])
         start_position = np.array(env.position())
-        results = {}
-        for method in args.methods:
-            custom = {CLOSED_LOOP: closed_loop_trial,
-                      ALIGNED: partial(aligned_trial, align_coverage_weight=args.align_coverage_weight)}.get(method)
-            if custom:
-                result = custom(env, episode, graph, goal_features, goal_descriptor, goal_position, goal_heading,
-                                encoder, args.local_budget)
-            else:
-                result = run_trial(env, episode, graph, goal_features, goal_descriptor, goal_position,
-                                   goal_heading, method, encoder, local_budget=args.local_budget)
-            aligned_at = result.pop('after_align_position', None)
-            if aligned_at is not None:
-                # Evaluation only: how well alignment matched the start node's pose.
-                node, (where, heading) = result['start_node'], aligned_at
-                result['align_error_m'] = float(np.linalg.norm(np.array(where) - positions[node]))
-                result['align_heading_deg'] = abs(math.degrees(math.remainder(heading - headings[node], 2 * math.pi)))
-            # Evaluation only: how far the retrieved nodes are from the true start and goal.
-            for role, node, truth in [('start', result['start_node'], start_position),
-                                      ('goal', result['goal_node'], goal_position)]:
-                result[f'{role}_node_error_m'] = (None if node is None
-                                                  else float(np.linalg.norm(positions[node] - truth)))
-            result['spl'] = (episode['geodesic_m'] / max(result['travel_m'], episode['geodesic_m'])
-                             if result['success'] else 0.0)
-            results[method] = result
+        def trial_results(noise=None):
+            results = {}
+            for method in args.methods:
+                custom = {CLOSED_LOOP: closed_loop_trial,
+                          ALIGNED: partial(aligned_trial, align_coverage_weight=args.align_coverage_weight)}.get(method)
+                if custom:
+                    result = custom(env, episode, graph, goal_features, goal_descriptor, goal_position, goal_heading,
+                                    encoder, args.local_budget, noise=noise)
+                else:
+                    result = run_trial(env, episode, graph, goal_features, goal_descriptor, goal_position,
+                                       goal_heading, method, encoder, noise=noise, local_budget=args.local_budget)
+                aligned_at = result.pop('after_align_position', None)
+                if aligned_at is not None:
+                    # Evaluation only: how well alignment matched the start node's pose.
+                    node, (where, heading) = result['start_node'], aligned_at
+                    result['align_error_m'] = float(np.linalg.norm(np.array(where) - positions[node]))
+                    result['align_heading_deg'] = abs(math.degrees(math.remainder(heading - headings[node], 2 * math.pi)))
+                # Evaluation only: how far the retrieved nodes are from the true start and goal.
+                for role, node, truth in [('start', result['start_node'], start_position),
+                                          ('goal', result['goal_node'], goal_position)]:
+                    result[f'{role}_node_error_m'] = (None if node is None
+                                                      else float(np.linalg.norm(positions[node] - truth)))
+                result['spl'] = (episode['geodesic_m'] / max(result['travel_m'], episode['geodesic_m'])
+                                 if result['success'] else 0.0)
+                results[method] = result
+            return results
+
+        results = trial_results()
+        perturbed = {}
+        for name, noise in args.conditions.items():
+            print(f"{episode['id']}: running {name}", flush=True)
+            perturbed[name] = trial_results(noise)
         row = dict(episode=episode['id'], scan=record['scan'], geodesic_m=episode['geodesic_m'],
                    along_trajectory_m=episode['along_trajectory_m'], start_anchor=episode['start_anchor'],
-                   goal_anchor=episode['goal_anchor'], seconds=round(perf_counter() - began, 1), methods=results)
-        with path.open('x', encoding='utf-8') as stream:
-            stream.write(json.dumps(row, indent=2) + '\n')
+                   goal_anchor=episode['goal_anchor'], start=episode['start'], goal=episode['goal'],
+                   local_budget=args.local_budget, seconds=round(perf_counter() - began, 1), methods=results)
+        if perturbed:
+            row['perturbations'] = perturbed
+        write_report(path, row)
         for method, r in results.items():
             print(f"{episode['id']} {method}: {'SUCCESS' if r['success'] else 'fail':7s} {r['termination']:8s} "
                   f"pos {r['final_position_m']:6.2f} m  head {r['final_heading_deg']:5.1f} deg  "
@@ -241,8 +254,31 @@ def evaluate_scan(env, record, encoder, args, folder):
                   f"{r['actions']} actions  ({row['seconds']} s)", flush=True)
 
 
+def write_report(path, report):
+    pending = path.with_suffix('.tmp')
+    pending.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+    pending.replace(path)
+
+
+def write_perturbation_reports(folder, scan, conditions):
+    if not conditions:
+        return
+    episodes = [json.loads(path.read_text()) for path in sorted(folder.glob(f'{scan}-*.json'))]
+    for name, noise in conditions.items():
+        rows = [dict(episode=row['episode'], scan=scan, nominal_report=f"{row['episode']}.json",
+                     methods=row['perturbations'][name])
+                for row in episodes if name in row.get('perturbations', {})]
+        report = dict(combination=name, scene=scan, settings=vars(noise),
+                      depth_edge_threshold_m=DEPTH_EDGE_THRESHOLD_M,
+                      depth_edge_spread_px=DEPTH_EDGE_SPREAD_PX, episodes=rows)
+        path = folder / f'perturbation-{name}.json'
+        write_report(path, report)
+        print(path, flush=True)
+
+
 def summarize(output, methods):
-    rows = [json.loads(p.read_text()) for p in sorted(output.glob('*/*.json'))]
+    rows = [json.loads(p.read_text()) for p in sorted(output.glob('*/*.json'))
+            if not p.name.startswith('perturbation-')]
     summary = {}
     for method in methods:
         trials = [(row['scan'], row['methods'][method]) for row in rows if method in row['methods']]
@@ -292,7 +328,17 @@ def main():
     parser.add_argument('--align-coverage-weight', type=float, default=0.0,
                         help='graph_align_mpc: coverage penalty while aligning with the start node '
                              '(default 0; the final MPC keeps 0.4)')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--perturbations', nargs='?', const=PERTURBATIONS, type=Path,
+                      help='Run nominal and perturbation trials using the specified suite')
+    mode.add_argument('--nominal-only', action='store_true', help='Run only nominal trials (default)')
     args = parser.parse_args()
+    try:
+        args.conditions = load_perturbations(args.perturbations) if args.perturbations else {}
+    except (OSError, TypeError, ValueError) as exc:
+        parser.error(str(exc))
+    if args.local_budget < 1 or (args.episodes_per_scan is not None and args.episodes_per_scan < 1):
+        parser.error('Budgets and episode counts must be positive')
     manifest = json.loads((args.dataset / 'manifest.json').read_text())
     scans = args.scans or manifest['scans']
     config = args.dataset_config or args.data_dir / 'mp3d.scene_dataset_config.json'
@@ -306,6 +352,8 @@ def main():
     settings = dict(dataset=str(args.dataset), methods=args.methods, local_budget=args.local_budget)
     if ALIGNED in args.methods:
         settings['align_coverage_weight'] = args.align_coverage_weight
+    if args.conditions:
+        settings['perturbations'] = {name: vars(noise) for name, noise in args.conditions.items()}
     args.output.mkdir(parents=True, exist_ok=True)
     saved = args.output / 'settings.json'
     if saved.exists() and json.loads(saved.read_text()) != settings:
@@ -318,14 +366,14 @@ def main():
         folder = args.output / scan
         folder.mkdir(exist_ok=True)
         wanted = record['episodes'][:args.episodes_per_scan]
-        if all((folder / f"{e['id']}.json").exists() for e in wanted):
-            continue
-        print(f'{scan}: building graph from {record["trajectory"]["steps"] + 1} views', flush=True)
-        env = open_scan(scenes, scan)
-        try:
-            evaluate_scan(env, record, encoder, args, folder)
-        finally:
-            env.close()
+        if any(not (folder / f"{e['id']}.json").exists() for e in wanted):
+            print(f'{scan}: building graph from {record["trajectory"]["steps"] + 1} views', flush=True)
+            env = open_scan(scenes, scan)
+            try:
+                evaluate_scan(env, record, encoder, args, folder)
+            finally:
+                env.close()
+        write_perturbation_reports(folder, scan, args.conditions)
     summary = summarize(args.output, args.methods)
     print(json.dumps(summary, indent=2))
 

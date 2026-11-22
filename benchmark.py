@@ -14,7 +14,7 @@ from navigation import STEP, TURN, Dino, Graph, HabitatRoom, LocalMap, Planner, 
 
 ROOT = Path(__file__).resolve().parent
 MANIFEST = ROOT / 'configs/course_benchmark.json'
-PERTURBATIONS = ROOT / 'perturbation.json'
+PERTURBATIONS = ROOT / 'configs' / 'perturbation.json'
 METHODS = ('graph_mpc', 'local_mpc', 'graph_replay', 'graph_rgb_mpc')
 ACTIONS = {'F': 'forward', 'L': 'left', 'R': 'right'}
 ACTION_BUDGET = 250
@@ -36,6 +36,7 @@ class Perturbation:
     longitudinal_noise_m: float = 0.0
     lateral_noise_m: float = 0.0
     turn_noise_deg: float = 0.0
+    rgb_model: str = 'blur'
 
     @property
     def enabled(self):
@@ -44,14 +45,18 @@ class Perturbation:
                     or (self.rgb_patch_radius_px and self.rgb_noise_max and self.rgb_patch_mean))
 
     def validate(self):
+        if self.rgb_model not in ('blur', 'color_offset'):
+            raise ValueError('rgb_model must be blur or color_offset')
         if not isinstance(self.seed, int) or isinstance(self.seed, bool) or self.seed < 0:
             raise ValueError('seed must be a nonnegative integer')
         for name, value in vars(self).items():
-            if name != 'seed' and (isinstance(value, bool) or not isinstance(value, (int, float))
+            if name not in ('seed', 'rgb_model') and (isinstance(value, bool) or not isinstance(value, (int, float))
                                    or not math.isfinite(value) or value < 0):
                 raise ValueError(f'{name} must be a finite nonnegative number')
         if self.longitudinal_noise_m > STEP or self.turn_noise_deg > math.degrees(TURN):
             raise ValueError('longitudinal and turn noise must not exceed the nominal action size')
+        if self.rgb_model == 'blur' and self.rgb_noise_max > 255:
+            raise ValueError('rgb_noise_max must not exceed 255 for blur')
 
     def step(self, env, action, rng):
         # The same three random variates are drawn at each action index for every method.
@@ -77,7 +82,13 @@ class Perturbation:
     def rgb_frame(self, rgb, rng):
         height, width = rgb.shape[:2]
         noisy = rgb.astype(np.float32)
-        for _ in range(rng.poisson(self.rgb_patch_mean)):
+        count = rng.poisson(self.rgb_patch_mean)
+        if not count:
+            return rgb
+        if self.rgb_model == 'blur':
+            sigma = self.rgb_noise_max / 10
+            blurred = gaussian_filter(noisy, (sigma, sigma, 0))
+        for _ in range(count):
             cy, cx = rng.integers([height, width])
             radius = self.rgb_patch_radius_px
             ry, rx = radius * rng.uniform(0.8, 1.2, size=2)
@@ -85,8 +96,13 @@ class Perturbation:
             x0, x1 = max(0, math.floor(cx - rx)), min(width, math.ceil(cx + rx) + 1)
             y, x = np.ogrid[y0:y1, x0:x1]
             profile = np.maximum(0, 1 - ((y - cy) / ry)**2 - ((x - cx) / rx)**2)
-            offset = rng.uniform(-self.rgb_noise_max, self.rgb_noise_max, size=3)
-            noisy[y0:y1, x0:x1] += profile[..., None] * offset
+            patch = noisy[y0:y1, x0:x1]
+            if self.rgb_model == 'blur':
+                strength = rng.uniform(0.5, 1.0)
+                patch += (blurred[y0:y1, x0:x1] - patch) * (strength * profile[..., None])
+            else:
+                offset = rng.uniform(-self.rgb_noise_max, self.rgb_noise_max, size=3)
+                patch += profile[..., None] * offset
         return np.rint(np.clip(noisy, 0, 255)).astype(rgb.dtype)
 
     def depth_frame(self, depth, rng):
@@ -119,6 +135,28 @@ class Perturbation:
         if self.depth_edge_noise_m:
             depth = self.depth_frame(depth, rngs[1])
         return rgb, depth
+
+
+class TrialObservations:
+    """Provide seeded trial observations and keep the clean RGB frame for scoring."""
+
+    def __init__(self, env, episode_id, start, noise=None):
+        self.env = env
+        self.noise = noise
+        if noise is not None:
+            seed = np.random.SeedSequence([noise.seed, *episode_id.encode('utf-8')])
+            self.rngs = [np.random.default_rng(stream) for stream in seed.spawn(3)]
+        self._update(*env.reset(start))
+
+    def _update(self, rgb, depth):
+        self.clean_rgb = rgb
+        self.rgb, self.depth = (rgb, depth) if self.noise is None else self.noise.observe(rgb, depth, self.rngs)
+
+    def step(self, action):
+        frame = (self.env.step(action) if self.noise is None
+                 else self.noise.step(self.env, action, self.rngs[2]))
+        self._update(*frame)
+        return self.rgb, self.depth
 
 
 def survey(env, episode):
@@ -216,14 +254,8 @@ def prepare_episode(env, episode, encoder):
 
 def run_trial(env, episode, graph, goal_features, goal_descriptor, goal_position, goal_heading,
               method, encoder, noise=None, local_budget=None):
-    rgb, depth = env.reset(episode['start'])
-    clean_rgb = rgb
-    if noise is not None:
-        # Reset the streams for every method so equal observations at equal steps
-        # receive equal noise, even when the methods take different routes.
-        seed = np.random.SeedSequence([noise.seed, *episode['id'].encode('utf-8')])
-        rngs = [np.random.default_rng(stream) for stream in seed.spawn(3)]
-        rgb, depth = noise.observe(rgb, depth, rngs)
+    observations = TrialObservations(env, episode['id'], episode['start'], noise)
+    rgb, depth = observations.rgb, observations.depth
     positions = [env.position()]
     planner = Planner(HORIZON)
     local_latencies = []
@@ -263,15 +295,12 @@ def run_trial(env, episode, graph, goal_features, goal_descriptor, goal_position
         if action == 'stop':
             termination = 'stop'
             break
-        rgb, depth = env.step(action) if noise is None else noise.step(env, action, rngs[2])
-        clean_rgb = rgb
-        if noise is not None:
-            rgb, depth = noise.observe(rgb, depth, rngs)
+        rgb, depth = observations.step(action)
         positions.append(env.position())
 
     position_error = float(np.linalg.norm(positions[-1] - goal_position))
     heading_error = abs(math.degrees(math.remainder(env.heading() - goal_heading, 2 * math.pi)))
-    _, final_descriptor = encoder(clean_rgb)
+    _, final_descriptor = encoder(observations.clean_rgb)
     # DINO returns unit-normalized CLS descriptors. Clamp roundoff before subtraction.
     image_cosine_distance = 1.0 - float(np.clip(final_descriptor @ goal_descriptor, -1.0, 1.0))
     success = termination == 'stop' and position_error <= .30 + 1e-6 and heading_error <= 15 + 1e-4
@@ -316,7 +345,7 @@ def load_perturbations(path):
         raise ValueError('Perturbation file must map combination names to settings')
     conditions = {}
     for name, settings in configs.items():
-        if not re.fullmatch(r'[a-zA-Z0-9_-]+', name) or not isinstance(settings, dict):
+        if name == 'nominal' or not re.fullmatch(r'[a-zA-Z0-9_-]+', name) or not isinstance(settings, dict):
             raise ValueError(f'Invalid perturbation combination: {name!r}')
         noise = Perturbation(**settings)
         noise.validate()
@@ -338,7 +367,7 @@ def main():
     parser.add_argument('--rgb-patch-radius-px', type=float, default=0.0,
                         help='Enable RGB noise with this typical patch radius in pixels')
     parser.add_argument('--rgb-noise-max', type=float, default=32.0,
-                        help='Maximum per-patch channel offset on the RGB 0–255 scale')
+                        help='RGB blur strength (0–255); Gaussian sigma is strength / 10 pixels')
     parser.add_argument('--rgb-patch-mean', type=float, default=4.0,
                         help='Mean of the Poisson-distributed RGB patch count per frame')
     parser.add_argument('--depth-edge-noise-m', type=float, default=0.0,
@@ -351,7 +380,7 @@ def main():
     parser.add_argument('--turn-noise-deg', type=float, default=0.0,
                         help='Maximum angular overshoot or undershoot per turn in degrees')
     parser.add_argument('--perturbations', nargs='?', const=PERTURBATIONS, type=Path,
-                        help='Run all combinations from a JSON file (default: perturbation.json)')
+                        help='Run all combinations from a JSON file (default: configs/perturbation.json)')
     args = parser.parse_args()
     noise = Perturbation(args.rgb_patch_radius_px, args.rgb_noise_max, args.rgb_patch_mean,
                          args.depth_edge_noise_m, args.noise_seed, args.longitudinal_noise_m,
