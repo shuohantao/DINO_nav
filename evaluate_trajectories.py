@@ -24,7 +24,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from benchmark import ACTIONS, HORIZON, METHODS, ROOT, run_trial
+from benchmark import ACTIONS, HORIZON, METHODS, ROOT,  DEPTH_EDGE_SPREAD_PX, DEPTH_EDGE_THRESHOLD_M, EXTRA_METHODS, run_trial
 from collect_trajectories import available_scans, open_scan
 from navigation import Dino, Graph, LocalMap, Planner
 
@@ -192,8 +192,9 @@ def closed_loop_trial(env, episode, graph, goal_features, goal_descriptor, goal_
 
 
 def evaluate_scan(env, record, encoder, args, folder):
+    servoing = {CLOSED_LOOP, ALIGNED, *EXTRA_METHODS}  # methods that compare views with the nodes' patch features
     graph, positions, headings = build_graph(env, record['trajectory'], encoder,
-                                             keep_features=bool({CLOSED_LOOP, ALIGNED} & set(args.methods)))
+                                             keep_features=bool(servoing & set(args.methods)))
     episodes = record['episodes'][:args.episodes_per_scan]
     for episode in episodes:
         path = folder / f"{episode['id']}.json"
@@ -215,6 +216,12 @@ def evaluate_scan(env, record, encoder, args, folder):
             else:
                 result = run_trial(env, episode, graph, goal_features, goal_descriptor, goal_position,
                                    goal_heading, method, encoder, local_budget=args.local_budget)
+                if 'follower' in result:
+                    # Evaluation only: the true poses [x, -z, yaw] of the route's first and last node,
+                    # to score closed_loop's pose estimates.
+                    result['route_ends'] = [[round(float(value), 4) for value in
+                                             (positions[node][0], -positions[node][2], headings[node])]
+                                            for node in (result['start_node'], result['goal_node'])]    
             aligned_at = result.pop('after_align_position', None)
             if aligned_at is not None:
                 # Evaluation only: how well alignment matched the start node's pose.
@@ -284,7 +291,8 @@ def main():
                         help='Folder holding the scans, as used for collection')
     parser.add_argument('--dataset-config', type=Path, help='Required for MP3D; see collect_trajectories.py')
     parser.add_argument('--output', type=Path, required=True, help='Results folder; rerun the same command to resume')
-    parser.add_argument('--methods', nargs='+', choices=(*METHODS, CLOSED_LOOP, ALIGNED), default=['graph_mpc'])
+    parser.add_argument('--methods', nargs='+', choices=(*METHODS, *EXTRA_METHODS, CLOSED_LOOP, ALIGNED),
+                        default=['graph_mpc'])
     parser.add_argument('--scans', nargs='+', help='Subset of the dataset scans')
     parser.add_argument('--episodes-per-scan', type=int, help='Evaluate only the first N episodes of each scan')
     parser.add_argument('--local-budget', type=int, default=250,
