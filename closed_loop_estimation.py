@@ -600,8 +600,8 @@ class ClosedLoopFollower:
             action = steer(error, self.last_turn)
             if action == 'forward' and view.collision(ACTION_STEP['forward']):
                 # The depth says something is within 0.25 m of the next position. The step is taken anyway, and the
-                # flag is only kept for the report. Real images: this check also fired before 4 of the survey's own
-                # 64 forward steps, and at one start it fired for every heading the route could be followed in.
+                # flag is only kept for the report. Real images: it fired before 74 of the 438 forward steps of the
+                # validation surveys, and at one start it fired for every heading the route could be followed in.
                 info['blocked'] = True
             if action != 'forward':
                 self.last_turn = action
