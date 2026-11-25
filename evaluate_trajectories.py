@@ -28,7 +28,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from benchmark import (ACTIONS, DEPTH_EDGE_SPREAD_PX, DEPTH_EDGE_THRESHOLD_M, HORIZON,
+from benchmark import (ACTIONS, DEPTH_EDGE_SPREAD_PX, DEPTH_EDGE_THRESHOLD_M, EXTRA_METHODS, HORIZON,
                        METHODS, PERTURBATIONS, ROOT, TrialObservations, load_perturbations, run_trial)
 from collect_trajectories import available_scans, open_scan
 from navigation import Dino, Graph, LocalMap, Planner
@@ -406,6 +406,10 @@ def selected(record, args):
 
 
 def evaluate_scan(env, record, encoder, args, folder):
+    servoing = {CLOSED_LOOP, ALIGNED, *EXTRA_METHODS}  # methods that compare views with the nodes' patch features
+    graph, positions, headings = build_graph(env, record['trajectory'], encoder,
+                                             keep_features=bool(servoing & set(args.methods)))
+    episodes = record['episodes'][:args.episodes_per_scan]
     graph, positions, headings = build_graph(
         env, record['trajectory'], encoder,
         keep_features=bool({CLOSED_LOOP, ALIGNED, POSE_MPC} & set(args.methods)))
@@ -432,6 +436,12 @@ def evaluate_scan(env, record, encoder, args, folder):
                 else:
                     result = run_trial(env, episode, graph, goal_features, goal_descriptor, goal_position,
                                        goal_heading, method, encoder, noise=noise, local_budget=args.local_budget)
+                if 'follower' in result:
+                    # Evaluation only: the true poses [x, -z, yaw] of the route's first and last node,
+                    # to score closed_loop's pose estimates.
+                    result['route_ends'] = [[round(float(value), 4) for value in
+                                             (positions[node][0], -positions[node][2], headings[node])]
+                                            for node in (result['start_node'], result['goal_node'])]
                 aligned_at = result.pop('after_align_position', None)
                 if aligned_at is not None:
                     # Evaluation only: how well alignment matched the start node's pose.
