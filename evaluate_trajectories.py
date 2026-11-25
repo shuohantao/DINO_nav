@@ -28,7 +28,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from benchmark import (ACTIONS, DEPTH_EDGE_SPREAD_PX, DEPTH_EDGE_THRESHOLD_M, EXTRA_METHODS, HORIZON,
+from benchmark import (ACTIONS, DEPTH_EDGE_SPREAD_PX, DEPTH_EDGE_THRESHOLD_M, HORIZON,
                        METHODS, PERTURBATIONS, ROOT, TrialObservations, load_perturbations, run_trial)
 from collect_trajectories import available_scans, open_scan
 from navigation import Dino, Graph, LocalMap, Planner
@@ -406,10 +406,6 @@ def selected(record, args):
 
 
 def evaluate_scan(env, record, encoder, args, folder):
-    servoing = {CLOSED_LOOP, ALIGNED, *EXTRA_METHODS}  # methods that compare views with the nodes' patch features
-    graph, positions, headings = build_graph(env, record['trajectory'], encoder,
-                                             keep_features=bool(servoing & set(args.methods)))
-    episodes = record['episodes'][:args.episodes_per_scan]
     graph, positions, headings = build_graph(
         env, record['trajectory'], encoder,
         keep_features=bool({CLOSED_LOOP, ALIGNED, POSE_MPC} & set(args.methods)))
