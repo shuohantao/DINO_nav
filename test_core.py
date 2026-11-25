@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 import benchmark
 import collect_trajectories as tours
+import relative_pose as rp
 from navigation import Graph, LocalMap, Planner, feature_loss, motion, normalize, render_rgb_check
 
 
@@ -125,6 +126,96 @@ class CoreTests(unittest.TestCase):
         stops = tours.coverage_stops(points, clearance, lambda a, b: float(np.linalg.norm(a - b)), 3.)
         self.assertEqual([i for i, _ in stops], [5, 1, 9])
         self.assertEqual(sorted(set().union(*(covered for _, covered in stops))), list(range(11)))
+
+    def test_vectorized_prediction_matches_render_and_feature_loss(self):
+        rng = np.random.default_rng(5)
+        depth = rng.uniform(.5, 6, (224, 224))
+        depth[100:140, 60:120] = np.nan   # holes like missing mesh
+        local = LocalMap(depth, self.features)
+        poses = np.c_[rng.uniform(-.8, .8, 40), rng.uniform(-.8, .8, 40), rng.uniform(-.8, .8, 40)]
+        patches = local.render_many(poses)
+        goal = normalize(rng.normal(size=(16, 16, 12))).astype(np.float32)
+        for weight in (.4, 0.):
+            losses = Planner(coverage_weight=weight).pose_losses(local, poses, goal)
+            for pose, row, loss in zip(poses, patches, losses):
+                mask, source = local.visible_patches(pose)
+                np.testing.assert_array_equal(row >= 0, mask.reshape(-1))
+                np.testing.assert_array_equal(row[mask.reshape(-1)], local.patch[source])
+                pred, mask = local.render(pose)
+                self.assertAlmostEqual(loss, feature_loss(pred, goal, mask, weight), places=5)
+        np.testing.assert_array_equal(local.collides_many(poses[:, :2]), [local.collision(p) for p in poses])
+
+    def test_pose_search_finds_a_target_beside_the_robot(self):
+        # Distinct patches at varied depths (parallax separates sideways motion from turning, unlike a
+        # flat wall); the target view is taken 0.5 m to the right, which no 3-step action sequence reaches.
+        depth = np.repeat(np.repeat(np.random.default_rng(9).uniform(1, 5, (16, 16)), 14, 0), 14, 1)
+        local = LocalMap(depth, self.features)
+        truth = np.array([.5, 0., 0.])
+        target, mask = local.render(truth)
+        target[~mask] = self.features[0, 0]
+        pose, _ = Planner(coverage_weight=0.).search_pose(local, target)
+        np.testing.assert_allclose(pose, truth, atol=1e-9)
+
+    def test_pose_contrast_is_high_for_a_target_in_view_and_low_for_an_unrelated_one(self):
+        depth = np.repeat(np.repeat(np.random.default_rng(9).uniform(1, 5, (16, 16)), 14, 0), 14, 1)
+        local = LocalMap(depth, self.features)
+        planner = Planner(coverage_weight=0.)
+        target, mask = local.render(np.array([.5, 0., 0.]))
+        target[~mask] = self.features[0, 0]
+        unrelated = normalize(np.random.default_rng(2).normal(size=(16, 16, 12))).astype(np.float32)
+        contrasts = []
+        for goal in (target, unrelated):
+            pose, loss = planner.search_pose(local, goal)
+            contrasts.append(planner.pose_contrast(local, goal, pose, loss))
+        self.assertGreater(contrasts[0], .2)
+        self.assertLess(contrasts[1], .05)
+
+    def test_go_to_turns_in_place_until_the_target_is_seen(self):
+        calls, taken = [], []
+
+        def estimate(rgb, depth, prior):
+            calls.append(prior)
+            return (0., .5, 0.) if len(taken) >= 3 else None
+
+        def step(action):
+            taken.append(action)
+            return None, None
+        rp.goto(None, None, estimate, step, 10, .1, look=5)
+        self.assertEqual(taken[:3], ['right'] * 3)
+        self.assertEqual(taken[3], 'forward')
+        taken.clear()
+        rp.goto(None, None, lambda *_: None, step, 10, .1, look=2)
+        self.assertEqual(taken, ['right'] * 2)  # gives up after look turns
+
+    def test_go_to_replaces_a_wrong_first_estimate_once_two_estimates_agree(self):
+        truth = [(0., .9, 0.)]   # the real target in the robot frame, moved with every action
+        calls = []
+
+        def estimate(rgb, depth, prior):
+            calls.append(prior)
+            return (-.8, .3, 0.) if len(calls) == 1 else truth[0]
+
+        def step(action):
+            truth[0] = rp.after(truth[0], action)
+            return None, None
+        for reacquire, reached in ((True, True), (False, False)):
+            truth[0], calls[:] = (0., .9, 0.), []
+            _, _, target, _ = rp.goto(None, None, estimate, step, 40, .1, reacquire=reacquire)
+            self.assertEqual(np.hypot(*truth[0][:2]) <= .2, reached)
+
+    def test_target_update_follows_the_motion_model(self):
+        x, z, yaw = rp.after((0., 1., 0.), 'right')
+        np.testing.assert_allclose((x, z, yaw), (-np.sin(rp.TURN), np.cos(rp.TURN), -rp.TURN), atol=1e-9)
+        self.assertAlmostEqual(rp.after((0., 1., 0.), 'forward')[1], 1 - motion(np.zeros(3), 'forward')[1])
+
+    def test_go_to_controller_turns_toward_a_target_beside_it_and_stops_on_arrival(self):
+        self.assertEqual(rp.decide((.5, 0., 0.), .1, False)[0], 'right')
+        self.assertEqual(rp.decide((0., .5, 0.), .1, False)[0], 'forward')
+        self.assertEqual(rp.decide((.02, .03, np.radians(20)), .1, False)[0], 'right')
+        self.assertIsNone(rp.decide((.02, .03, 0.), .1, False)[0])
+        # Once near, the robot drives again only beyond hold x tolerance.
+        self.assertIsNone(rp.decide((0., .18, 0.), .1, True)[0])
+        self.assertEqual(rp.decide((0., .18, 0.), .1, True, hold=1.5)[0], 'forward')
 
     def test_pairs_follow_the_directed_tape_and_minimum_geodesic(self):
         draws = [dict(anchor=a, point=np.array([x, 0., 0.])) for a, x in [(5, 0.), (2, 1.), (9, 4.), (3, 0.)]]

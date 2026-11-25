@@ -70,6 +70,8 @@ class LocalMap:
         xyz = np.stack([(px-w/2)*d/(w/2), (py-h/2)*d/(w/2), d],-1)
         self.points = xyz[valid]
         self.features = features[v//4,u//4][valid]
+        self.patch = (v//4*16 + u//4)[valid]   # source patch of each point, for render_many
+        self.grid = features.reshape(256, -1)
 
     def visible_patches(self, pose):
         """Return the common score mask and the source point nearest each visible patch."""
@@ -100,6 +102,40 @@ class LocalMap:
         p = self.points
         body = (p[:,1]>-.25)&(p[:,1]<1.05)
         return bool(np.any(body & ((p[:,0]-x)**2+(p[:,2]-z)**2 < .25**2)))
+
+    def render_many(self, poses, chunk=128):
+        """Vectorized visible_patches for many poses: the source patch of the nearest point in each of the
+        256 cells, or -1 where nothing projects. Same projection and nearest-surface rule as render()."""
+        poses = np.asarray(poses, float)
+        out = np.full((len(poses), 256), -1, np.int64)
+        px, py, pz = self.points[:, 0], self.points[:, 1], self.points[:, 2]
+        index = np.arange(len(px))
+        for start in range(0, len(poses), chunk):
+            block = poses[start:start + chunk]
+            c, s = np.cos(block[:, 2])[:, None], np.sin(block[:, 2])[:, None]
+            dx, dz = px[None] - block[:, None, 0], pz[None] - block[:, None, 1]
+            x, z = c * dx - s * dz, s * dx + c * dz   # (points - [x, 0, z]) @ rotation(yaw)
+            with np.errstate(all='ignore'):
+                u = np.floor(8 * x / z + 8)
+                v = np.floor(8 * py[None] / z + 8)
+            keep = (z > .05) & (u >= 0) & (u < 16) & (v >= 0) & (v < 16)
+            b, k = np.nonzero(keep)
+            cell = (v[b, k] * 16 + u[b, k]).astype(np.int64)
+            key = b * 256 + cell
+            order = np.lexsort((index[k], z[b, k], key))  # by cell, then depth, then point order
+            keys, first = np.unique(key[order], return_index=True)
+            out[start + keys // 256, keys % 256] = self.patch[k[order[first]]]
+        return out
+
+    def collides_many(self, positions):
+        """Vectorized collision() for an array of (x, z) positions."""
+        p = self.points
+        body = p[(p[:, 1] > -.25) & (p[:, 1] < 1.05)][:, [0, 2]]
+        if not len(body):
+            return np.zeros(len(positions), bool)
+        positions = np.asarray(positions, float)
+        d2 = ((positions[:, None, :] - body[None]) ** 2).sum(-1)
+        return (d2 < .25 ** 2).any(1)
 
 def feature_loss(pred, target, mask, coverage_weight=.4):
     coverage = float(mask.mean())
@@ -167,6 +203,61 @@ class Planner:
             return 'left', {'fallback':'no feasible rollout'}
         candidates.sort()
         return candidates[0][1][0], {'cost':candidates[0][0], 'sequence':candidates[0][1]}
+
+    def pose_losses(self, local, poses, goal):
+        """feature_loss of the predicted view at each pose, vectorized over poses."""
+        patches = local.render_many(poses)
+        similarity = normalize(local.grid.astype(np.float64)) @ normalize(goal.reshape(256, -1).astype(np.float64)).T
+        mask = patches >= 0
+        cosine = np.where(mask, 1 - similarity[np.maximum(patches, 0), np.arange(256)], 0.)
+        visible = mask.sum(1)
+        coverage = visible / 256
+        loss = cosine.sum(1) / np.maximum(visible, 1) + self.coverage_weight * (1 - coverage)
+        loss[coverage < .35] = 10.0
+        return loss
+
+    def pose_contrast(self, local, goal, best, best_loss, radius=.5):
+        """How distinct the search's minimum is: the lowest loss on a coarse grid (+/-1.5 m, +/-45 degrees)
+        among poses farther than radius from the best pose, minus the best loss. A target out of view
+        leaves the loss flat, so its spurious minimum has little contrast. Poses whose prediction shows
+        too little to be scored are left out; without any, the minimum cannot be told apart (0)."""
+        poses = np.stack(np.meshgrid(np.arange(-1.5, 1.51, .25), np.arange(-1.5, 1.51, .25),
+                                     np.radians(np.arange(-45, 46, 15)), indexing='ij'), -1).reshape(-1, 3)
+        poses = poses[np.hypot(poses[:, 0] - best[0], poses[:, 1] - best[1]) > radius]
+        losses = self.pose_losses(local, poses[~local.collides_many(poses[:, :2])], goal)
+        losses = losses[losses < 10]
+        return float(losses.min()) - best_loss if len(losses) else 0.0
+
+    def search_pose(self, local, goal, prior=None):
+        """Pose-space MPC: the lowest predicted-loss pose among holonomic candidates around the robot.
+
+        Candidates include poses beside and behind the robot, which no short action sequence reaches; a
+        separate controller decides how to drive there. Without a prior the search covers +/-1.5 m and
+        +/-45 degrees, otherwise +/-0.4 m and +/-30 degrees around the prior; a finer grid then refines the best
+        pose. Staying put is always a candidate. Poses that the depth shows inside an obstacle are skipped.
+        Returns the pose (x, z, yaw) in the robot frame and its loss.
+        """
+        if prior is None:
+            xs = np.arange(-1.5, 1.51, .2)
+            yaws = np.radians(np.arange(-45, 46, 15))
+            center = np.zeros(3)
+        else:
+            center = np.asarray(prior, float)
+            xs = np.arange(-.4, .41, .1)
+            yaws = np.radians(np.arange(-30, 31, 15))
+        best = np.zeros(3)
+        best_loss = self.pose_losses(local, best[None], goal)[0]
+        for spacing, offsets in ((xs, yaws), (np.arange(-.1, .11, .05), np.radians([-7.5, 0, 7.5]))):
+            base = center if spacing is xs else best
+            gx, gz, gy = np.meshgrid(base[0] + spacing, base[1] + spacing, base[2] + offsets, indexing='ij')
+            poses = np.stack([gx.ravel(), gz.ravel(), gy.ravel()], 1)
+            poses = poses[~local.collides_many(poses[:, :2])]
+            if len(poses):
+                losses = self.pose_losses(local, poses, goal)
+                k = int(losses.argmin())
+                if losses[k] < best_loss:
+                    best, best_loss = poses[k], float(losses[k])
+        return best, best_loss
 
 class Graph:
     def __init__(self):

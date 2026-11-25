@@ -35,7 +35,7 @@ METHODS = {
     'graph_rgb_mpc': 'Graph + RGB-splat MPC',
     'graph_closed_mpc': 'Closed-loop graph + MPC',
     'graph_align_mpc': 'Aligned graph replay + MPC',
-    'closed_loop': 'Graph + pose-estimate following',
+    'graph_mpc_pose': 'Graph + pose-space MPC',
 }
 SIZE = (1120, 704)
 FPS = 6

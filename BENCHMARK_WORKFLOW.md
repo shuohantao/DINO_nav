@@ -37,7 +37,8 @@ tours=configs/hm3d_minival_tours
 # Run paired nominal and perturbed trials. Drop --scans to include all scans.
 bash run_wsl.sh evaluate_trajectories.py --dataset "$tours" --data-dir "$hm3d" \
   --scans 00806-tQ5s4ShP627 --perturbations --output outputs/hm3d_perturbed \
-  --methods graph_mpc local_mpc graph_replay graph_rgb_mpc graph_closed_mpc graph_align_mpc
+  --methods graph_mpc local_mpc graph_replay graph_rgb_mpc graph_closed_mpc graph_align_mpc \
+  graph_mpc_pose
 
 # Run only nominal trials. Omitting --perturbations also selects nominal mode.
 bash run_wsl.sh evaluate_trajectories.py --dataset "$tours" --data-dir "$hm3d" \
@@ -51,7 +52,7 @@ same `--dataset-config` used for collection if it is outside the data directory.
 
 The evaluator builds one directed graph per scan. It reuses the clean
 graph and goal image across controllers and conditions. Its default method is
-`graph_mpc`; use `--methods` to choose others and `--episodes-per-scan` for a
+`graph_mpc_pose`, the final method; use `--methods` to choose others and `--episodes-per-scan` for a
 smoke run. The action budget is the recorded route length plus
 `--local-budget` (250 by default). The evaluator writes one nominal JSON per
 episode and one `perturbation-<name>.json`

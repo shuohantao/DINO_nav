@@ -11,11 +11,11 @@ graph_closed_mpc follows the same route closed-loop instead of replaying its
 recorded actions: at every step it relocalizes along the route and runs the
 feature MPC toward a node a few steps ahead. graph_align_mpc first runs the
 feature MPC toward the start node's view, then replays the route as graph_mpc
-does. Both have the same total budget as graph_mpc.
-
-closed_loop (closed_loop_estimation.py) also follows the route closed-loop: it estimates the robot's pose on the
-route from every view and steers toward a point ahead on the route. It runs through benchmark.run_trial
-like the course methods, with the same budget.
+does. graph_mpc_pose, the final method, searches the MPC's predicted-view loss
+over holonomic candidate poses instead of action sequences, and a controller
+(relative_pose.py) drives to the best pose: onto the start node, back onto the
+route at periodic drift checks, and to the goal photo's pose. It uses the same
+inputs as graph_mpc. All variants have the same total budget as graph_mpc.
 """
 import argparse
 from functools import partial
@@ -32,9 +32,24 @@ from benchmark import (ACTIONS, DEPTH_EDGE_SPREAD_PX, DEPTH_EDGE_THRESHOLD_M, EX
                        METHODS, PERTURBATIONS, ROOT, TrialObservations, load_perturbations, run_trial)
 from collect_trajectories import available_scans, open_scan
 from navigation import Dino, Graph, LocalMap, Planner
+import relative_pose as rp
 
 CLOSED_LOOP = 'graph_closed_mpc'
 ALIGNED = 'graph_align_mpc'
+POSE_MPC = 'graph_mpc_pose'
+# graph_mpc_pose settings, tuned on the first 5 episodes per scan of configs/hm3d_minival_tours.
+MPC_CONFIDENT_LOSS = .35  # an estimate counts only if its predicted loss is at most this...
+MPC_CONTRAST = .01        # ...and no pose 0.5 m away predicts as well (a flat landscape finds nothing)
+MPC_CANDIDATES = 5        # retrieved start nodes whose pose is searched; the best confident match is used
+MPC_LOOKS = 6             # views, 60 degrees apart, searched for a start node before giving up
+MPC_LOOK_TURNS = 23       # in-place turns allowed to find the goal photo when it is out of view
+MPC_ALIGN_STEPS = 60      # most actions spent driving to the start node
+MPC_APPROACH_STEPS = 80   # most actions spent driving to the goal photo's pose
+MPC_CHECK_EVERY = 10      # recorded actions between drift checks during replay
+MPC_CHECK_STEPS = 30      # most actions spent on one drift correction
+MPC_DRIFT_M, MPC_DRIFT_YAW = .15, math.radians(10)
+MPC_ALIGN_TOL = .15
+MPC_HOLD = 1.5            # final approach: drive again once the goal drifts beyond 1.5 x tolerance
 ALIGN_STEPS = 50  # most actions spent aligning with the start node before the route is replayed
 LOOKAHEAD = 3    # route nodes ahead whose features are the servo target, matching the MPC horizon
 WINDOW = 10      # route nodes searched when relocalizing; progress never moves backwards
@@ -42,7 +57,8 @@ STALL = 20       # actions without progress before the target is advanced anyway
 
 
 def build_graph(env, trajectory, encoder, keep_features=False):
-    """Replay the tape with rendering. Patch features are kept (as float16) only for methods that servo to nodes.
+    """Replay the tape with rendering. Patch features are kept (as float16) only for methods that servo to
+    nodes.
 
     Node positions and headings are returned for scoring only; no method receives them.
     """
@@ -63,6 +79,192 @@ def build_graph(env, trajectory, encoder, keep_features=False):
     if np.abs(positions[-1] - trajectory['end_position']).max() > 1e-5:
         raise RuntimeError('Trajectory replay diverged; run collect_trajectories.py --check')
     return graph, positions, np.array(headings)
+
+
+def mpc_pose_trial(env, episode, graph, goal_features, goal_descriptor, goal_position, goal_heading,
+                   encoder, local_budget, noise=None):
+    """graph_mpc_pose: graph_mpc's inputs, with the MPC searching holonomic target poses.
+
+    Instead of scoring three-action sequences, the MPC scores candidate poses around the robot (+/-1.5 m,
+    +/-45 degrees) by their predicted-view loss, which reaches targets beside and behind the robot.
+    relative_pose.goto then drives to the best pose with forward and turn actions, re-estimating after
+    every action. An estimate counts only if its loss is at most MPC_CONFIDENT_LOSS and stands out from
+    poses 0.5 m away.
+
+    0. Search the top MPC_CANDIDATES retrieved start nodes and keep the best confident match, turning in
+       place to look for one if none is in view.
+    1. Drive to the start node's pose.
+    2. Replay the route. Every MPC_CHECK_EVERY recorded actions, estimate the node the robot should have
+       reached and drive back onto it when it is more than MPC_DRIFT_M or MPC_DRIFT_YAW off.
+    3. Drive to the goal photo's pose, turning in place to look for it if it is out of view, then STOP.
+       If the goal is never estimated, the feature MPC takes over as in graph_mpc.
+    """
+    observations = TrialObservations(env, episode['id'], episode['start'], noise)
+    rgb, depth = observations.rgb, observations.depth
+    positions, actions, local_latencies = [env.position()], [], []
+    begin = perf_counter()
+    _, descriptor = encoder(rgb)
+    start_node, goal_node = graph.nearest(descriptor), graph.nearest(goal_descriptor)
+    termination, path, edges = 'budget', [], []
+
+    def plan_route(start):
+        route = graph.route(start, goal_node)
+        return [start] + [node for node, _ in route], [edge for _, edge in route]
+
+    try:
+        path, edges = plan_route(start_node)
+    except ValueError:
+        termination = 'no_route'
+    graph_latency = (perf_counter() - begin) * 1000
+    recorded = sum(len(edge) for edge in edges)
+    budget = recorded + local_budget   # also allows looking for a start node when there is no route yet
+    stats = dict(align_actions=0, look_actions=0, start_verified=None, checks=0, corrections=0,
+                 correction_actions=0, approach_actions=0, goal_estimated=False)
+    handover = None
+
+    def step(action):
+        if len(actions) >= budget:
+            return None
+        actions.append(action)
+        observation = observations.step(action)
+        positions.append(env.position())
+        return observation
+
+    def timed(estimator):
+        def estimate(rgb, depth, prior):
+            began = perf_counter()
+            result = estimator(rgb, depth, prior)
+            local_latencies.append((perf_counter() - began) * 1000)
+            return result
+        return estimate
+
+    search = Planner(HORIZON, coverage_weight=0.0)
+
+    def local_map(rgb, depth):
+        feats, _ = encoder(rgb)
+        return LocalMap(depth, feats)
+
+    def mpc_search(local, target_feats, prior=None):
+        """The best pose for the target in the robot frame and its loss, or None if not confident."""
+        pose, loss = search.search_pose(local, target_feats, prior)
+        if loss > MPC_CONFIDENT_LOSS or search.pose_contrast(local, target_feats, pose, loss) < MPC_CONTRAST:
+            return None, loss
+        return pose, loss
+
+    def mpc_estimate(target_feats):
+        def estimate(rgb, depth, prior):
+            local = local_map(rgb, depth)
+            pose, _ = mpc_search(local, target_feats, prior)
+            if pose is None and prior is not None:  # not near the prediction: search wider
+                pose, _ = mpc_search(local, target_feats)
+            if pose is None:  # target not found; the controller coasts on its motion prediction
+                return None
+            return float(pose[0]), float(pose[1]), float(pose[2])
+        return timed(estimate)
+
+    def verified_start(rgb, depth):
+        """Among the start candidates retrieved for this view, the confident one with the lowest loss."""
+        feats, view_descriptor = encoder(rgb)
+        local = LocalMap(depth, feats)
+        ranked = np.argsort(-(np.stack([node[1] for node in graph.nodes]) @ view_descriptor))
+        best = None
+        for node in (int(n) for n in ranked[:MPC_CANDIDATES]):
+            try:
+                graph.route(node, goal_node)
+            except ValueError:
+                continue
+            began = perf_counter()
+            pose, loss = mpc_search(local, graph.nodes[node][0].astype(np.float32))
+            local_latencies.append((perf_counter() - began) * 1000)
+            if pose is not None and (best is None or loss < best[1]):
+                best = node, loss
+        return best
+
+    def to_node(node):
+        return mpc_estimate(graph.nodes[node][0].astype(np.float32))
+
+    after_graph = None
+    # 0. Verify the start node, looking around in 60 degree turns if no candidate is found, and facing the
+    # first view again if none is. Candidates without a route to the goal node are skipped, so this can
+    # also recover from 'no_route'.
+    chosen = None
+    for look in range(MPC_LOOKS + 1):
+        if look:
+            for _ in range(4):
+                observation = step('right')
+                if observation is None:
+                    break
+                rgb, depth = observation
+                stats['look_actions'] += 1
+        if look == MPC_LOOKS:
+            break
+        chosen = verified_start(rgb, depth)
+        if chosen:
+            break
+    stats['start_verified'] = chosen is not None
+    if chosen and (chosen[0] != start_node or termination == 'no_route'):
+        start_node, termination = chosen[0], 'budget'
+        path, edges = plan_route(start_node)
+        recorded = sum(len(edge) for edge in edges)
+        budget = recorded + local_budget
+    if termination != 'no_route':
+        # 1. Onto the graph.
+        rgb, depth, _, stats['align_actions'] = rp.goto(rgb, depth, to_node(start_node), step,
+                                                        MPC_ALIGN_STEPS, MPC_ALIGN_TOL, reacquire=True)
+        # 2. Replay with drift checks.
+        for k, edge in enumerate(edges):
+            if len(actions) >= budget:
+                break
+            remaining = sum(len(e) for e in edges[k:])
+            if k and k % MPC_CHECK_EVERY == 0 and budget - len(actions) > remaining + MPC_CHECK_STEPS:
+                stats['checks'] += 1
+                estimate = to_node(path[k])
+                # The robot should be near this node, so the search starts at the robot's own pose
+                # (and widens when the node is not found there).
+                offset = estimate(rgb, depth, (0., 0., 0.))
+                if offset and (math.hypot(offset[0], offset[1]) > MPC_DRIFT_M or abs(offset[2]) > MPC_DRIFT_YAW):
+                    stats['corrections'] += 1
+                    rgb, depth, _, taken = rp.goto(rgb, depth, estimate, step, MPC_CHECK_STEPS, MPC_ALIGN_TOL,
+                                                   reacquire=True)
+                    stats['correction_actions'] += taken
+            for action in edge:
+                observation = step(action)
+                if observation is None:
+                    break
+                rgb, depth = observation
+        # Evaluation only: distance to the goal when the route hands over to the final approach.
+        after_graph = float(np.linalg.norm(np.array(env.position()) - goal_position))
+
+        # 3. To the goal photo's pose.
+        handover = len(actions)
+        rgb, depth, target, _ = rp.goto(rgb, depth, mpc_estimate(goal_features), step, MPC_APPROACH_STEPS, .15,
+                                        reacquire=True, look=MPC_LOOK_TURNS, hold=MPC_HOLD)
+        stats['approach_actions'] = len(actions) - handover
+        stats['goal_estimated'] = target is not None
+        if target is None:  # Fall back on the feature MPC toward the goal image, as graph_mpc does.
+            planner = Planner(HORIZON)
+            while len(actions) < budget:
+                patches, _ = encoder(rgb)
+                action, _ = planner.plan(LocalMap(depth, patches), goal_features)
+                if action == 'stop':
+                    break
+                rgb, depth = step(action)
+        if len(actions) < budget:
+            actions.append('stop')
+            termination = 'stop'
+
+    position_error = float(np.linalg.norm(positions[-1] - goal_position))
+    heading_error = abs(math.degrees(math.remainder(env.heading() - goal_heading, 2 * math.pi)))
+    _, final_descriptor = encoder(observations.clean_rgb)
+    success = termination == 'stop' and position_error <= .30 + 1e-6 and heading_error <= 15 + 1e-4
+    return dict(method=POSE_MPC, success=success, termination=termination,
+                final_position_m=position_error,
+                final_goal_dino_cosine_distance=1.0 - float(np.clip(final_descriptor @ goal_descriptor, -1, 1)),
+                final_heading_deg=heading_error, actions=len(actions), motion_actions=len(positions) - 1,
+                travel_m=float(np.linalg.norm(np.diff(positions, axis=0), axis=1).sum()),
+                start_node=start_node, goal_node=goal_node, graph_actions=handover, recorded_route=recorded,
+                after_graph_position_m=after_graph, graph_plan_ms=graph_latency, **stats,
+                local_plan_ms=local_latencies, action_trace=actions)
 
 
 def aligned_trial(env, episode, graph, goal_features, goal_descriptor, goal_position, goal_heading,
@@ -198,11 +400,20 @@ def closed_loop_trial(env, episode, graph, goal_features, goal_descriptor, goal_
                 local_plan_ms=local_latencies, action_trace=actions)
 
 
+def selected(record, args):
+    episodes = record['episodes'][args.skip_episodes:]
+    return episodes if args.episodes_per_scan is None else episodes[:args.episodes_per_scan]
+
+
 def evaluate_scan(env, record, encoder, args, folder):
     servoing = {CLOSED_LOOP, ALIGNED, *EXTRA_METHODS}  # methods that compare views with the nodes' patch features
     graph, positions, headings = build_graph(env, record['trajectory'], encoder,
                                              keep_features=bool(servoing & set(args.methods)))
     episodes = record['episodes'][:args.episodes_per_scan]
+    graph, positions, headings = build_graph(
+        env, record['trajectory'], encoder,
+        keep_features=bool({CLOSED_LOOP, ALIGNED, POSE_MPC} & set(args.methods)))
+    episodes = selected(record, args)
     for episode in episodes:
         path = folder / f"{episode['id']}.json"
         if path.exists():
@@ -217,7 +428,8 @@ def evaluate_scan(env, record, encoder, args, folder):
             results = {}
             for method in args.methods:
                 custom = {CLOSED_LOOP: closed_loop_trial,
-                          ALIGNED: partial(aligned_trial, align_coverage_weight=args.align_coverage_weight)}.get(method)
+                          ALIGNED: partial(aligned_trial, align_coverage_weight=args.align_coverage_weight),
+                          POSE_MPC: mpc_pose_trial}.get(method)
                 if custom:
                     result = custom(env, episode, graph, goal_features, goal_descriptor, goal_position, goal_heading,
                                     encoder, args.local_budget, noise=noise)
@@ -331,10 +543,12 @@ def main():
                         help='Folder holding the scans, as used for collection')
     parser.add_argument('--dataset-config', type=Path, help='Required for MP3D; see collect_trajectories.py')
     parser.add_argument('--output', type=Path, required=True, help='Results folder; rerun the same command to resume')
-    parser.add_argument('--methods', nargs='+', choices=(*METHODS, *EXTRA_METHODS, CLOSED_LOOP, ALIGNED),
-                        default=['graph_mpc'])
+    parser.add_argument('--methods', nargs='+', choices=(*METHODS, CLOSED_LOOP, ALIGNED, POSE_MPC),
+                        default=[POSE_MPC], help='Methods to run (default: graph_mpc_pose, the final method)')
     parser.add_argument('--scans', nargs='+', help='Subset of the dataset scans')
     parser.add_argument('--episodes-per-scan', type=int, help='Evaluate only the first N episodes of each scan')
+    parser.add_argument('--skip-episodes', type=int, default=0,
+                        help='Skip the first K episodes of each scan, e.g. to hold out the ones used for tuning')
     parser.add_argument('--local-budget', type=int, default=250,
                         help='Actions allowed after the graph route, including STOP (default: 250)')
     parser.add_argument('--align-coverage-weight', type=float, default=0.0,
@@ -351,6 +565,8 @@ def main():
         parser.error(str(exc))
     if args.local_budget < 1 or (args.episodes_per_scan is not None and args.episodes_per_scan < 1):
         parser.error('Budgets and episode counts must be positive')
+    if args.skip_episodes < 0:
+        parser.error('--skip-episodes cannot be negative')
     manifest = json.loads((args.dataset / 'manifest.json').read_text())
     scans = args.scans or manifest['scans']
     config = args.dataset_config or args.data_dir / 'mp3d.scene_dataset_config.json'
@@ -377,7 +593,7 @@ def main():
         record = json.loads((args.dataset / f'{scan}.json').read_text())
         folder = args.output / scan
         folder.mkdir(exist_ok=True)
-        wanted = record['episodes'][:args.episodes_per_scan]
+        wanted = selected(record, args)
         if any(not (folder / f"{e['id']}.json").exists() for e in wanted):
             print(f'{scan}: building graph from {record["trajectory"]["steps"] + 1} views', flush=True)
             env = open_scan(scenes, scan)
