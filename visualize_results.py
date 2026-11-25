@@ -35,7 +35,6 @@ METHODS = {
     'graph_rgb_mpc': 'Graph + RGB-splat MPC',
     'graph_closed_mpc': 'Closed-loop graph + MPC',
     'graph_align_mpc': 'Aligned graph replay + MPC',
-    'graph_pose': 'Graph + pose registration',
     'graph_mpc_pose': 'Graph + pose-space MPC',
 }
 SIZE = (1120, 704)

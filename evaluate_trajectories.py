@@ -11,12 +11,11 @@ graph_closed_mpc follows the same route closed-loop instead of replaying its
 recorded actions: at every step it relocalizes along the route and runs the
 feature MPC toward a node a few steps ahead. graph_align_mpc first runs the
 feature MPC toward the start node's view, then replays the route as graph_mpc
-does. graph_pose replaces the feature MPC with metric relative pose estimates
-(relative_pose.py): it drives to the start node, replays the route with
-periodic drift corrections, and drives to the goal photo's estimated pose.
-graph_mpc_pose does the same with the MPC's predicted-view loss as the pose
-estimator, searched over holonomic candidate poses, and needs no node depth.
-All variants have the same total budget as graph_mpc.
+does. graph_mpc_pose, the final method, searches the MPC's predicted-view loss
+over holonomic candidate poses instead of action sequences, and a controller
+(relative_pose.py) drives to the best pose: onto the start node, back onto the
+route at periodic drift checks, and to the goal photo's pose. It uses the same
+inputs as graph_mpc. All variants have the same total budget as graph_mpc.
 """
 import argparse
 from functools import partial
@@ -26,7 +25,6 @@ from pathlib import Path
 from statistics import median
 from time import perf_counter
 from types import SimpleNamespace
-import zlib
 
 import numpy as np
 
@@ -38,21 +36,17 @@ import relative_pose as rp
 
 CLOSED_LOOP = 'graph_closed_mpc'
 ALIGNED = 'graph_align_mpc'
-POSE = 'graph_pose'
 POSE_MPC = 'graph_mpc_pose'
-POSE_ALIGN_STEPS = 60      # most actions spent driving to the start node
-POSE_APPROACH_STEPS = 80   # most actions spent driving to the goal photo's pose
-CHECK_EVERY = 20           # recorded actions between drift checks during replay
-CHECK_STEPS = 20           # most actions spent on one drift correction
-DRIFT_M, DRIFT_YAW = .15, math.radians(10)
 # graph_mpc_pose settings, tuned on the first 5 episodes per scan of configs/hm3d_minival_tours.
 MPC_CONFIDENT_LOSS = .35  # an estimate counts only if its predicted loss is at most this...
 MPC_CONTRAST = .01        # ...and no pose 0.5 m away predicts as well (a flat landscape finds nothing)
 MPC_CANDIDATES = 5        # retrieved start nodes whose pose is searched; the best confident match is used
 MPC_LOOKS = 6             # views, 60 degrees apart, searched for a start node before giving up
 MPC_LOOK_TURNS = 23       # in-place turns allowed to find the goal photo when it is out of view
-MPC_CHECK_EVERY = 10
-MPC_CHECK_STEPS = 30
+MPC_ALIGN_STEPS = 60      # most actions spent driving to the start node
+MPC_APPROACH_STEPS = 80   # most actions spent driving to the goal photo's pose
+MPC_CHECK_EVERY = 10      # recorded actions between drift checks during replay
+MPC_CHECK_STEPS = 30      # most actions spent on one drift correction
 MPC_DRIFT_M, MPC_DRIFT_YAW = .15, math.radians(10)
 MPC_ALIGN_TOL = .15
 MPC_HOLD = 1.5            # final approach: drive again once the goal drifts beyond 1.5 x tolerance
@@ -62,57 +56,52 @@ WINDOW = 10      # route nodes searched when relocalizing; progress never moves 
 STALL = 20       # actions without progress before the target is advanced anyway
 
 
-def build_graph(env, trajectory, encoder, keep_features=False, keep_points=False):
+def build_graph(env, trajectory, encoder, keep_features=False):
     """Replay the tape with rendering. Patch features are kept (as float16) only for methods that servo to
-    nodes, and per-patch 3D points from the teach run's depth only for graph_pose.
+    nodes.
 
     Node positions and headings are returned for scoring only; no method receives them.
     """
-    graph, positions, headings, points = Graph(), [], [], []
+    graph, positions, headings = Graph(), [], []
 
-    def add(rgb, depth, action=None):
+    def add(rgb, action=None):
         patches, descriptor = encoder(rgb)
         graph.add(patches.astype(np.float16) if keep_features else None, descriptor, [action] if action else None)
         positions.append(env.position())
         headings.append(env.heading())
-        if keep_points:
-            xyz, ok = rp.patch_points(depth)
-            points.append((xyz.astype(np.float16), ok))
 
-    rgb, depth = env.reset(trajectory['start'])
-    add(rgb, depth)
+    rgb, _ = env.reset(trajectory['start'])
+    add(rgb)
     for key in trajectory['actions']:
-        rgb, depth = env.step(ACTIONS[key])
-        add(rgb, depth, ACTIONS[key])
+        rgb, _ = env.step(ACTIONS[key])
+        add(rgb, ACTIONS[key])
     positions = np.array(positions)
     if np.abs(positions[-1] - trajectory['end_position']).max() > 1e-5:
         raise RuntimeError('Trajectory replay diverged; run collect_trajectories.py --check')
-    return graph, positions, np.array(headings), points
+    return graph, positions, np.array(headings)
 
 
-def pose_trial(env, episode, graph, goal_features, goal_descriptor, goal_position, goal_heading,
-               encoder, local_budget, node_points, estimator='registration', noise=None):
-    """Retrieval and route as graph_mpc; a target pose estimate for alignment, drift checks, and the goal.
+def mpc_pose_trial(env, episode, graph, goal_features, goal_descriptor, goal_position, goal_heading,
+                   encoder, local_budget, noise=None):
+    """graph_mpc_pose: graph_mpc's inputs, with the MPC searching holonomic target poses.
 
+    Instead of scoring three-action sequences, the MPC scores candidate poses around the robot (+/-1.5 m,
+    +/-45 degrees) by their predicted-view loss, which reaches targets beside and behind the robot.
+    relative_pose.goto then drives to the best pose with forward and turn actions, re-estimating after
+    every action. An estimate counts only if its loss is at most MPC_CONFIDENT_LOSS and stands out from
+    poses 0.5 m away.
+
+    0. Search the top MPC_CANDIDATES retrieved start nodes and keep the best confident match, turning in
+       place to look for one if none is in view.
     1. Drive to the start node's pose.
-    2. Replay the route. Every CHECK_EVERY recorded actions, estimate the node the robot should have
-       reached and drive back onto it when it is more than DRIFT_M or DRIFT_YAW off.
-    3. Drive to the goal photo's pose, then STOP. If the goal is never estimated, the feature MPC takes
-       over as in graph_mpc.
-
-    estimator='registration' (graph_pose) matches DINO patches and solves for the pose: 3D-3D against a
-    node's stored depth, 2D-3D for the goal photo. estimator='mpc' (graph_mpc_pose) is the MPC searching
-    over holonomic candidate poses with its predicted-view loss. It needs only the current RGB-D view and
-    the target's DINO features, like graph_mpc. An estimate counts only if its predicted loss is at most
-    MPC_CONFIDENT_LOSS and stands out from poses 0.5 m away. The MPC variant also picks the start node
-    among the retrieved candidates by that loss, turning in place to look for one if none is found,
-    checks drift every MPC_CHECK_EVERY recorded actions, and turns in place to look for the goal photo
-    when it is not in view at the end of the route.
+    2. Replay the route. Every MPC_CHECK_EVERY recorded actions, estimate the node the robot should have
+       reached and drive back onto it when it is more than MPC_DRIFT_M or MPC_DRIFT_YAW off.
+    3. Drive to the goal photo's pose, turning in place to look for it if it is out of view, then STOP.
+       If the goal is never estimated, the feature MPC takes over as in graph_mpc.
     """
     observations = TrialObservations(env, episode['id'], episode['start'], noise)
     rgb, depth = observations.rgb, observations.depth
     positions, actions, local_latencies = [env.position()], [], []
-    rng = np.random.default_rng(zlib.crc32(episode['id'].encode()))
     begin = perf_counter()
     _, descriptor = encoder(rgb)
     start_node, goal_node = graph.nearest(descriptor), graph.nearest(goal_descriptor)
@@ -128,7 +117,7 @@ def pose_trial(env, episode, graph, goal_features, goal_descriptor, goal_positio
         termination = 'no_route'
     graph_latency = (perf_counter() - begin) * 1000
     recorded = sum(len(edge) for edge in edges)
-    budget = 0 if termination == 'no_route' else recorded + local_budget
+    budget = recorded + local_budget   # also allows looking for a start node when there is no route yet
     stats = dict(align_actions=0, look_actions=0, start_verified=None, checks=0, corrections=0,
                  correction_actions=0, approach_actions=0, goal_estimated=False)
     handover = None
@@ -150,11 +139,6 @@ def pose_trial(env, episode, graph, goal_features, goal_descriptor, goal_positio
         return estimate
 
     search = Planner(HORIZON, coverage_weight=0.0)
-    mpc = estimator == 'mpc'
-    reacquire = mpc
-    align_tol = MPC_ALIGN_TOL if mpc else .10
-    drift_m, drift_yaw = (MPC_DRIFT_M, MPC_DRIFT_YAW) if mpc else (DRIFT_M, DRIFT_YAW)
-    check_every, check_steps = (MPC_CHECK_EVERY, MPC_CHECK_STEPS) if mpc else (CHECK_EVERY, CHECK_STEPS)
 
     def local_map(rgb, depth):
         feats, _ = encoder(rgb)
@@ -174,9 +158,8 @@ def pose_trial(env, episode, graph, goal_features, goal_descriptor, goal_positio
             if pose is None and prior is not None:  # not near the prediction: search wider
                 pose, _ = mpc_search(local, target_feats)
             if pose is None:  # target not found; the controller coasts on its motion prediction
-                return None, 0
-            # The search has no match count; MIN_UPDATE lets the controller gate it like a normal estimate.
-            return (float(pose[0]), float(pose[1]), float(pose[2])), rp.MIN_UPDATE
+                return None
+            return float(pose[0]), float(pose[1]), float(pose[2])
         return timed(estimate)
 
     def verified_start(rgb, depth):
@@ -198,62 +181,51 @@ def pose_trial(env, episode, graph, goal_features, goal_descriptor, goal_positio
         return best
 
     def to_node(node):
-        node_feats = graph.nodes[node][0].astype(np.float32)
-        if estimator == 'mpc':
-            return mpc_estimate(node_feats)
-        node_xyz, node_ok = node_points[node]
-
-        def estimate(rgb, depth, prior):
-            feats, _ = encoder(rgb)
-            xyz, ok = rp.patch_points(depth)
-            est, inliers = rp.register_3d(xyz, ok, feats, node_xyz.astype(float), node_ok, node_feats, rng)
-            return (rp.invert(est) if est else None), inliers
-        return timed(estimate)
+        return mpc_estimate(graph.nodes[node][0].astype(np.float32))
 
     after_graph = None
-    if mpc:
-        # 0. Verify the start node, looking around in 60 degree turns if no candidate is found, and facing
-        # the first view again if none is. Candidates without a route to the goal node are skipped, so
-        # this can also recover from 'no_route'.
+    # 0. Verify the start node, looking around in 60 degree turns if no candidate is found, and facing the
+    # first view again if none is. Candidates without a route to the goal node are skipped, so this can
+    # also recover from 'no_route'.
+    chosen = None
+    for look in range(MPC_LOOKS + 1):
+        if look:
+            for _ in range(4):
+                observation = step('right')
+                if observation is None:
+                    break
+                rgb, depth = observation
+                stats['look_actions'] += 1
+        if look == MPC_LOOKS:
+            break
+        chosen = verified_start(rgb, depth)
+        if chosen:
+            break
+    stats['start_verified'] = chosen is not None
+    if chosen and (chosen[0] != start_node or termination == 'no_route'):
+        start_node, termination = chosen[0], 'budget'
+        path, edges = plan_route(start_node)
+        recorded = sum(len(edge) for edge in edges)
         budget = recorded + local_budget
-        chosen = None
-        for look in range(MPC_LOOKS + 1):
-            if look:
-                for _ in range(4):
-                    observation = step('right')
-                    if observation is None:
-                        break
-                    rgb, depth = observation
-                    stats['look_actions'] += 1
-            if look == MPC_LOOKS:
-                break
-            chosen = verified_start(rgb, depth)
-            if chosen:
-                break
-        stats['start_verified'] = chosen is not None
-        if chosen and (chosen[0] != start_node or termination == 'no_route'):
-            start_node, termination = chosen[0], 'budget'
-            path, edges = plan_route(start_node)
-            recorded = sum(len(edge) for edge in edges)
-            budget = recorded + local_budget
     if termination != 'no_route':
         # 1. Onto the graph.
         rgb, depth, _, stats['align_actions'] = rp.goto(rgb, depth, to_node(start_node), step,
-                                                        POSE_ALIGN_STEPS, align_tol, reacquire)
+                                                        MPC_ALIGN_STEPS, MPC_ALIGN_TOL, reacquire=True)
         # 2. Replay with drift checks.
         for k, edge in enumerate(edges):
             if len(actions) >= budget:
                 break
             remaining = sum(len(e) for e in edges[k:])
-            if k and k % check_every == 0 and budget - len(actions) > remaining + check_steps:
+            if k and k % MPC_CHECK_EVERY == 0 and budget - len(actions) > remaining + MPC_CHECK_STEPS:
                 stats['checks'] += 1
                 estimate = to_node(path[k])
-                # The robot should be near this node, so the MPC search starts at the robot's own pose
+                # The robot should be near this node, so the search starts at the robot's own pose
                 # (and widens when the node is not found there).
-                offset, _ = estimate(rgb, depth, (0., 0., 0.) if mpc else None)
-                if offset and (math.hypot(offset[0], offset[1]) > drift_m or abs(offset[2]) > drift_yaw):
+                offset = estimate(rgb, depth, (0., 0., 0.))
+                if offset and (math.hypot(offset[0], offset[1]) > MPC_DRIFT_M or abs(offset[2]) > MPC_DRIFT_YAW):
                     stats['corrections'] += 1
-                    rgb, depth, _, taken = rp.goto(rgb, depth, estimate, step, check_steps, align_tol, reacquire)
+                    rgb, depth, _, taken = rp.goto(rgb, depth, estimate, step, MPC_CHECK_STEPS, MPC_ALIGN_TOL,
+                                                   reacquire=True)
                     stats['correction_actions'] += taken
             for action in edge:
                 observation = step(action)
@@ -264,15 +236,9 @@ def pose_trial(env, episode, graph, goal_features, goal_descriptor, goal_positio
         after_graph = float(np.linalg.norm(np.array(env.position()) - goal_position))
 
         # 3. To the goal photo's pose.
-        def to_goal(rgb, depth, prior):
-            feats, _ = encoder(rgb)
-            xyz, ok = rp.patch_points(depth)
-            return rp.register_2d3d(xyz, ok, feats, goal_features, prior=prior)
-
         handover = len(actions)
-        approach = mpc_estimate(goal_features) if estimator == 'mpc' else timed(to_goal)
-        rgb, depth, target, _ = rp.goto(rgb, depth, approach, step, POSE_APPROACH_STEPS, .15, reacquire,
-                                        look=MPC_LOOK_TURNS if mpc else 0, hold=MPC_HOLD if mpc else 2.0)
+        rgb, depth, target, _ = rp.goto(rgb, depth, mpc_estimate(goal_features), step, MPC_APPROACH_STEPS, .15,
+                                        reacquire=True, look=MPC_LOOK_TURNS, hold=MPC_HOLD)
         stats['approach_actions'] = len(actions) - handover
         stats['goal_estimated'] = target is not None
         if target is None:  # Fall back on the feature MPC toward the goal image, as graph_mpc does.
@@ -291,7 +257,7 @@ def pose_trial(env, episode, graph, goal_features, goal_descriptor, goal_positio
     heading_error = abs(math.degrees(math.remainder(env.heading() - goal_heading, 2 * math.pi)))
     _, final_descriptor = encoder(observations.clean_rgb)
     success = termination == 'stop' and position_error <= .30 + 1e-6 and heading_error <= 15 + 1e-4
-    return dict(method=POSE_MPC if estimator == 'mpc' else POSE, success=success, termination=termination,
+    return dict(method=POSE_MPC, success=success, termination=termination,
                 final_position_m=position_error,
                 final_goal_dino_cosine_distance=1.0 - float(np.clip(final_descriptor @ goal_descriptor, -1, 1)),
                 final_heading_deg=heading_error, actions=len(actions), motion_actions=len(positions) - 1,
@@ -440,10 +406,9 @@ def selected(record, args):
 
 
 def evaluate_scan(env, record, encoder, args, folder):
-    graph, positions, headings, points = build_graph(
+    graph, positions, headings = build_graph(
         env, record['trajectory'], encoder,
-        keep_features=bool({CLOSED_LOOP, ALIGNED, POSE, POSE_MPC} & set(args.methods)),
-        keep_points=POSE in args.methods)  # graph_mpc_pose keeps no node depth
+        keep_features=bool({CLOSED_LOOP, ALIGNED, POSE_MPC} & set(args.methods)))
     episodes = selected(record, args)
     for episode in episodes:
         path = folder / f"{episode['id']}.json"
@@ -460,8 +425,7 @@ def evaluate_scan(env, record, encoder, args, folder):
             for method in args.methods:
                 custom = {CLOSED_LOOP: closed_loop_trial,
                           ALIGNED: partial(aligned_trial, align_coverage_weight=args.align_coverage_weight),
-                          POSE: partial(pose_trial, node_points=points),
-                          POSE_MPC: partial(pose_trial, node_points=None, estimator='mpc')}.get(method)
+                          POSE_MPC: mpc_pose_trial}.get(method)
                 if custom:
                     result = custom(env, episode, graph, goal_features, goal_descriptor, goal_position, goal_heading,
                                     encoder, args.local_budget, noise=noise)
@@ -569,8 +533,8 @@ def main():
                         help='Folder holding the scans, as used for collection')
     parser.add_argument('--dataset-config', type=Path, help='Required for MP3D; see collect_trajectories.py')
     parser.add_argument('--output', type=Path, required=True, help='Results folder; rerun the same command to resume')
-    parser.add_argument('--methods', nargs='+', choices=(*METHODS, CLOSED_LOOP, ALIGNED, POSE, POSE_MPC),
-                        default=['graph_mpc'])
+    parser.add_argument('--methods', nargs='+', choices=(*METHODS, CLOSED_LOOP, ALIGNED, POSE_MPC),
+                        default=[POSE_MPC], help='Methods to run (default: graph_mpc_pose, the final method)')
     parser.add_argument('--scans', nargs='+', help='Subset of the dataset scans')
     parser.add_argument('--episodes-per-scan', type=int, help='Evaluate only the first N episodes of each scan')
     parser.add_argument('--skip-episodes', type=int, default=0,

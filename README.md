@@ -3,7 +3,10 @@
 Training-free image-goal navigation with frozen DINOv2 features, a directed
 observation/action graph, and local feature-space model-predictive control (MPC).
 The reproducible demo navigates from a bedroom to a TV room in a real
-Matterport3D scan rendered by Habitat-Sim.
+Matterport3D scan rendered by Habitat-Sim. The final method,
+[`graph_mpc_pose`](#final-method-graph_mpc_pose), runs the MPC over candidate
+poses around the robot instead of short action sequences. It is evaluated on
+the room-covering trajectories.
 
 The repository collects navigation data in two ways. The
 [course benchmark](#course-benchmark) records a short survey for each of 40
@@ -224,9 +227,11 @@ To use it, extract the HM3D minival scans as described under
 [`evaluate_trajectories.py`](evaluate_trajectories.py) runs the navigation
 methods on a dataset written by `collect_trajectories.py`. For each scan, it
 replays the trajectory with rendering and builds the DINO graph once: one node
-per view and one directed edge per recorded action. Each episode then runs
-through `benchmark.run_trial`, with the course benchmark's retrieval, routing,
-local MPC, and success test (STOP within 0.30 m and 15°).
+per view and one directed edge per recorded action. The course methods then run
+each episode through `benchmark.run_trial`, with the course benchmark's
+retrieval, routing, local MPC, and success test (STOP within 0.30 m and 15°).
+The final method, `graph_mpc_pose`, keeps that retrieval, routing, and success
+test (see below).
 
 The routes are long. On HM3D minival, replaying from the start anchor to the
 goal anchor takes a median of 470 recorded actions. The course benchmark's
@@ -236,8 +241,35 @@ so here each trial gets the graph route plus `--local-budget` local actions
 scoring only, how far the retrieved start and goal nodes are from the true
 poses.
 
-Two experimental variants can run alongside the course methods. Both keep
-`graph_mpc`'s retrieval, final MPC, total budget, and success test:
+### Final method: `graph_mpc_pose`
+
+`graph_mpc_pose` uses the same inputs as `graph_mpc`: the current RGB-D view
+and the DINO features stored in the graph. It changes what the MPC searches
+over. Instead of three-action sequences, it scores holonomic candidate poses
+around the robot (±1.5 m, ±45°) by their predicted-view loss. That reaches
+targets beside and behind the robot, which no short forward/turn sequence does.
+A separate controller ([`relative_pose.py`](relative_pose.py)) drives to the
+best pose with forward and turn actions: it turns toward the target, drives,
+and turns to the target's heading, re-estimating after every action. An
+estimate counts only if its loss is at most 0.35 and lower than that of any
+pose 0.5 m away. Otherwise the controller coasts on its own motion.
+
+1. **Start.** Search the top 5 retrieved start nodes and keep the best match,
+   turning in place to look if none is in view. Drive onto that node.
+2. **Route.** Replay the recorded actions. Every 10 of them, estimate the node
+   the robot should have reached, and drive back onto it if the robot is more
+   than 0.15 m or 10° off.
+3. **Goal.** Drive to the goal photo's pose, turning in place to look for it if
+   it is out of view, then STOP. If the goal is never found, the feature MPC
+   takes over as in `graph_mpc`.
+
+It keeps `graph_mpc`'s total budget and success test, and is the evaluator's
+default method.
+
+### Experimental variants
+
+Two variants of `graph_mpc` can run alongside it. Both keep `graph_mpc`'s
+retrieval, final MPC, total budget, and success test:
 
 - **`graph_closed_mpc`** follows the route closed-loop. At each step it
   relocalizes among the next 10 route nodes by CLS similarity and runs the
@@ -248,30 +280,8 @@ Two experimental variants can run alongside the course methods. Both keep
   omits the planner's coverage penalty by default
   (`--align-coverage-weight 0`).
 
-Two more variants replace the local MPC's three-action lookahead with an
-estimate of the target's pose relative to the robot. A separate controller
-([`relative_pose.py`](relative_pose.py)) then drives there with forward and
-turn actions: it turns toward the target, drives, and turns to the target's
-heading, re-estimating after every action. Both drive onto the start node,
-replay the route with periodic drift checks, and drive to the goal photo's
-estimated pose before STOP. They keep `graph_mpc`'s total budget and success
-test:
-
-- **`graph_pose`** matches DINO patches and solves for the pose: 3D-3D
-  registration against a node's depth, and planar PnP for the goal photo, which
-  has no depth. It keeps every node's depth, which `graph_mpc` does not.
-- **`graph_mpc_pose`** uses the same inputs as `graph_mpc`: the current RGB-D
-  view and DINO features. The estimator is the MPC's own predicted-view loss,
-  searched over holonomic candidate poses (±1.5 m, ±45°) instead of action
-  sequences. That reaches targets beside and behind the robot, which no short
-  forward/turn sequence does. An estimate counts only if its loss is at most
-  0.35 and lower than that of any pose 0.5 m away. It also checks the
-  top 5 retrieved start nodes and starts from the best match, turning in place
-  to look when none is in view. It checks drift every 10 recorded actions and
-  turns in place to look for the goal photo when it is not in view.
-
 ```bash
-# The full method on all 500 HM3D minival episodes.
+# The final method on all 500 HM3D minival episodes.
 bash run_wsl.sh evaluate_trajectories.py --dataset configs/hm3d_minival_tours \
   --data-dir data/scene_datasets/hm3d/minival --output outputs/hm3d_minival_eval
 
@@ -280,18 +290,29 @@ bash run_wsl.sh evaluate_trajectories.py --dataset configs/hm3d_minival_tours \
   --data-dir data/scene_datasets/hm3d/minival --episodes-per-scan 5 \
   --methods graph_mpc graph_closed_mpc graph_align_mpc --output outputs/hm3d_variants
 
-# The pose variants on the next 5 episodes of each scan, which were not used for tuning.
+# The final method and graph_mpc on the next 5 episodes of each scan, which were not used for tuning.
 bash run_wsl.sh evaluate_trajectories.py --dataset configs/hm3d_minival_tours \
   --data-dir data/scene_datasets/hm3d/minival --skip-episodes 5 --episodes-per-scan 5 \
-  --methods graph_mpc graph_pose graph_mpc_pose --output outputs/hm3d_heldout
+  --methods graph_mpc graph_mpc_pose --output outputs/hm3d_heldout
 ```
 
 Each episode writes one JSON file, so rerunning the same command resumes an
 interrupted run. `summary.json` gives success, SPL, final errors, terminations,
 retrieval accuracy, and planning latency for each method, overall and per scan.
-On the GPU setup above, `graph_mpc` takes about 5 s per episode, `graph_pose`
-about 20 s, and `graph_mpc_pose` 1–7 minutes: each pose estimate
-scores a few thousand candidate views.
+
+Add `--perturbations` to rerun every episode under each condition in
+[`configs/perturbation.json`](configs/perturbation.json): RGB blur, depth noise
+at depth edges, actuation noise, and their combinations. The noise is seeded
+per episode. Every method runs under it, the final method included, while the
+graph and goal photo stay clean. Each scan folder then also gets one
+`perturbation-<name>.json` report. [`BENCHMARK_WORKFLOW.md`](BENCHMARK_WORKFLOW.md)
+covers the condition settings and
+[`visualize_results.py`](visualize_results.py), which builds result tables and
+replays saved episodes as videos.
+
+On the GPU setup above, `graph_mpc` takes about 5 s per episode and
+`graph_mpc_pose` 1–7 minutes, because each pose estimate scores a few thousand
+candidate views.
 
 Results on HM3D minival, 5 episodes per scan (success = STOP within 0.30 m and 15°):
 
@@ -300,16 +321,13 @@ Results on HM3D minival, 5 episodes per scan (success = STOP within 0.30 m and 1
 | | Success | SPL | Success | SPL |
 | `graph_mpc` | 3/50 | 0.034 | 2/50 | 0.025 |
 | `graph_closed_mpc` | 4/50 | 0.037 | – | – |
-| `graph_pose` | 26/50 | 0.252 | 26/50 | 0.263 |
 | `graph_mpc_pose` | 35/50 | 0.327 | 38/50 | 0.371 |
 
-All `graph_mpc_pose` and `graph_pose` settings were tuned on the first 5
-episodes per scan. The held-out columns are the ones to quote. On the held-out
-episodes, `graph_mpc_pose` stops a median 0.16 m from the goal (`graph_pose`
-0.27 m, `graph_mpc` 3.85 m). It succeeds in 13 episodes where `graph_pose` fails,
-and fails in 1 where `graph_pose` succeeds. Its 12 failures are 5 goal nodes
-retrieved more than 1 m off, 4 other routes that ended more than 1.5 m from
-the goal, and 3 final approaches that stopped short.
+All `graph_mpc_pose` settings were tuned on the first 5 episodes per scan, so
+the held-out columns are the ones to quote. On the held-out episodes,
+`graph_mpc_pose` stops a median 0.16 m from the goal (`graph_mpc`: 3.85 m). Its
+12 failures are 5 goal nodes retrieved more than 1 m off, 4 other routes that
+ended more than 1.5 m from the goal, and 3 final approaches that stopped short.
 
 ## What the pipeline does
 
@@ -687,8 +705,8 @@ bash run_wsl.sh -m pip check
   is usually beside or behind the robot. Forward-only 15 cm steps and 15° turns
   with a 3-step horizon cannot reach such a target. Open-loop replay from an
   offset start also scrapes walls and drifts metres over hundreds of actions.
-  `graph_pose` and `graph_mpc_pose` address both. They estimate the target pose
-  directly and correct drift along the route.
+  The final method, `graph_mpc_pose`, addresses both. It estimates the target
+  pose directly and corrects drift along the route.
 - The predicted-view loss resolves offsets of about 0.15 m at best, and it is
   least accurate for targets 0.6 m or more behind the robot. There, moving
   along the view direction only changes scale. In 11 of `graph_mpc_pose`'s 15
@@ -698,7 +716,10 @@ bash run_wsl.sh -m pip check
   routes of 650–1,130 recorded actions.
 - The graph in this demo is a directed chain. Traversal replays actions open-loop,
   then invokes local MPC. It does not yet test branching routes, online graph
-  relocalization, motion noise, or physical mobile-robot dynamics.
+  relocalization, or physical mobile-robot dynamics. Sensor and actuation noise
+  are available through `--perturbations`, but the results above are nominal
+  (noise-free). Under actuation noise, headings leave the 15° grid that
+  `graph_mpc_pose`'s drift checks rely on.
 - Local features are rebuilt from the current observation. Multi-view fusion
   and reliable handling of unseen space are not implemented.
 - Local MPC can stop far from the goal. A low DINO loss is not a pose-success
@@ -710,13 +731,16 @@ bash run_wsl.sh -m pip check
 configs/course_benchmark.json  Frozen validation and test episodes
 benchmark.py            Matched evaluation and dataset verification
 collect_trajectories.py Room- and area-covering trajectories and episode sampling across MP3D/HM3D scans
-evaluate_trajectories.py Navigation methods on trajectory datasets, plus closed-loop, alignment, and pose variants
-relative_pose.py        Patch-match pose registration and the drive-to-pose controller
+evaluate_trajectories.py Navigation methods on trajectory datasets: graph_mpc_pose (final) and the closed-loop and alignment variants
+relative_pose.py        Drive-to-pose controller used by graph_mpc_pose
 configs/hm3d_minival_tours/ HM3D minival trajectories and episodes
+configs/perturbation.json Sensor and actuation noise conditions for --perturbations
 configs/long_route.json  Reproducible pilot episode
 navigation.py           Frozen encoder, directed graph, feature renderer, MPC, Habitat backend
 run_pipeline.py         Collection and matched navigation trials
 visualize.py            Panels, videos, PCA, and media checks
+visualize_results.py    Result tables and episode replay videos for evaluator runs
+BENCHMARK_WORKFLOW.md   Collection, evaluation, perturbation, and visualization commands
 verify_run.py           Recorded-action and held-out-image checks
 download_real_scene.py  Official scene downloader with archive checksum
 download_checkpoints.py Official DINO checkpoint prefetch and shape check

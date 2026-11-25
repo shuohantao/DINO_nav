@@ -175,7 +175,7 @@ class CoreTests(unittest.TestCase):
 
         def estimate(rgb, depth, prior):
             calls.append(prior)
-            return ((0., .5, 0.), rp.MIN_UPDATE) if len(taken) >= 3 else (None, 0)
+            return (0., .5, 0.) if len(taken) >= 3 else None
 
         def step(action):
             taken.append(action)
@@ -184,7 +184,7 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(taken[:3], ['right'] * 3)
         self.assertEqual(taken[3], 'forward')
         taken.clear()
-        rp.goto(None, None, lambda *_: (None, 0), step, 10, .1, look=2)
+        rp.goto(None, None, lambda *_: None, step, 10, .1, look=2)
         self.assertEqual(taken, ['right'] * 2)  # gives up after look turns
 
     def test_go_to_replaces_a_wrong_first_estimate_once_two_estimates_agree(self):
@@ -193,7 +193,7 @@ class CoreTests(unittest.TestCase):
 
         def estimate(rgb, depth, prior):
             calls.append(prior)
-            return ((-.8, .3, 0.) if len(calls) == 1 else truth[0]), rp.MIN_UPDATE
+            return (-.8, .3, 0.) if len(calls) == 1 else truth[0]
 
         def step(action):
             truth[0] = rp.after(truth[0], action)
@@ -202,20 +202,6 @@ class CoreTests(unittest.TestCase):
             truth[0], calls[:] = (0., .9, 0.), []
             _, _, target, _ = rp.goto(None, None, estimate, step, 40, .1, reacquire=reacquire)
             self.assertEqual(np.hypot(*truth[0][:2]) <= .2, reached)
-
-    def test_planar_registration_recovers_a_known_pose(self):
-        rng = np.random.default_rng(3)
-        node = np.c_[rng.uniform(-2, 2, 256), rng.uniform(-1, 1, 256), rng.uniform(1, 5, 256)].reshape(16, 16, 3)
-        x, z, yaw = .3, -.2, np.radians(10)
-        # The same patches seen from a camera at (x, z, yaw) in the node frame.
-        view = node.copy()
-        view[..., [0, 2]] = (node[..., [0, 2]] - [x, z]) @ rp.mat(yaw)
-        feats = normalize(rng.normal(size=(16, 16, 32)))
-        ok = np.ones((16, 16), bool)
-        est, inliers = rp.register_3d(view, ok, feats, node, ok, feats, rng)
-        np.testing.assert_allclose(est, (x, z, yaw), atol=1e-6)
-        self.assertEqual(inliers, 256)
-        np.testing.assert_allclose(rp.invert(rp.invert(est)), est, atol=1e-9)
 
     def test_target_update_follows_the_motion_model(self):
         x, z, yaw = rp.after((0., 1., 0.), 'right')
