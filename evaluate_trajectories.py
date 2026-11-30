@@ -28,7 +28,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from benchmark import (ACTIONS, DEPTH_EDGE_SPREAD_PX, DEPTH_EDGE_THRESHOLD_M, HORIZON,
+from benchmark import (ACTIONS, DEPTH_EDGE_SPREAD_PX, DEPTH_EDGE_THRESHOLD_M, EXTRA_METHODS, HORIZON,
                        METHODS, PERTURBATIONS, ROOT, TrialObservations, load_perturbations, run_trial)
 from collect_trajectories import available_scans, open_scan
 from navigation import Dino, Graph, LocalMap, Planner
@@ -408,7 +408,7 @@ def selected(record, args):
 def evaluate_scan(env, record, encoder, args, folder):
     graph, positions, headings = build_graph(
         env, record['trajectory'], encoder,
-        keep_features=bool({CLOSED_LOOP, ALIGNED, POSE_MPC} & set(args.methods)))
+        keep_features=bool({CLOSED_LOOP, ALIGNED, POSE_MPC, *EXTRA_METHODS} & set(args.methods)))
     episodes = selected(record, args)
     for episode in episodes:
         path = folder / f"{episode['id']}.json"
@@ -539,7 +539,7 @@ def main():
                         help='Folder holding the scans, as used for collection')
     parser.add_argument('--dataset-config', type=Path, help='Required for MP3D; see collect_trajectories.py')
     parser.add_argument('--output', type=Path, required=True, help='Results folder; rerun the same command to resume')
-    parser.add_argument('--methods', nargs='+', choices=(*METHODS, CLOSED_LOOP, ALIGNED, POSE_MPC),
+    parser.add_argument('--methods', nargs='+', choices=(*METHODS, *EXTRA_METHODS, CLOSED_LOOP, ALIGNED, POSE_MPC),
                         default=[POSE_MPC], help='Methods to run (default: graph_mpc_pose, the final method)')
     parser.add_argument('--scans', nargs='+', help='Subset of the dataset scans')
     parser.add_argument('--episodes-per-scan', type=int, help='Evaluate only the first N episodes of each scan')
