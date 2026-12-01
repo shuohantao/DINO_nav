@@ -1,0 +1,46 @@
+{
+  "variant": "local_mpc",
+  "nodes": 165,
+  "start_node": 0,
+  "goal_node": 164,
+  "initial_position_error_m": 12.054843136785697,
+  "initial_geodesic_m": 17.665685653686523,
+  "initial_feature_loss": 0.5772457122802734,
+  "after_graph_position_error_m": 12.054843136785697,
+  "final_position_error_m": 12.054843136785697,
+  "final_geodesic_m": 17.665685653686523,
+  "final_heading_error_deg": 15.000001420645443,
+  "final_feature_loss": 0.5772457122802734,
+  "graph_actions": 0,
+  "executed_motion_actions": 0,
+  "travel_distance_m": 0.0,
+  "action_budget": 250,
+  "horizon": 3,
+  "planner_simulator_queries": 0,
+  "trace": [
+    {
+      "phase": "mpc",
+      "action": "stop",
+      "position_eval": [
+        -10.394852638244629,
+        0.07244700193405151,
+        -3.655914068222046
+      ],
+      "cost": 0.6638325691223144,
+      "sequence": [
+        "stop"
+      ],
+      "actual_loss": 0.5772457122802734
+    }
+  ],
+  "execution_phases": [
+    "Initial bedroom view",
+    "Local MPC: stop"
+  ],
+  "limitations": [
+    "Navmesh-guided collection, not autonomous exploration",
+    "Deterministic camera-agent motion",
+    "Open-loop graph replay then local MPC",
+    "Single directed route, not a branching graph test"
+  ]
+}

@@ -1,0 +1,54 @@
+{
+  "graph_mpc": {
+    "variant": "graph_mpc",
+    "nodes": 165,
+    "start_node": 0,
+    "goal_node": 164,
+    "initial_position_error_m": 12.054843136785697,
+    "initial_geodesic_m": 17.665685653686523,
+    "initial_feature_loss": 0.5772457122802734,
+    "after_graph_position_error_m": 0.4665716835411658,
+    "final_position_error_m": 0.16664870809792975,
+    "final_geodesic_m": 0.16664870083332062,
+    "final_heading_error_deg": 1.142712833433125e-05,
+    "final_feature_loss": 0.123145192861557,
+    "graph_actions": 164,
+    "executed_motion_actions": 166,
+    "travel_distance_m": 18.487099088385996,
+    "action_budget": 250,
+    "horizon": 3,
+    "planner_simulator_queries": 0,
+    "limitations": [
+      "Navmesh-guided collection, not autonomous exploration",
+      "Deterministic camera-agent motion",
+      "Open-loop graph replay then local MPC",
+      "Single directed route, not a branching graph test"
+    ]
+  },
+  "local_mpc": {
+    "variant": "local_mpc",
+    "nodes": 165,
+    "start_node": 0,
+    "goal_node": 164,
+    "initial_position_error_m": 12.054843136785697,
+    "initial_geodesic_m": 17.665685653686523,
+    "initial_feature_loss": 0.5772457122802734,
+    "after_graph_position_error_m": 12.054843136785697,
+    "final_position_error_m": 12.054843136785697,
+    "final_geodesic_m": 17.665685653686523,
+    "final_heading_error_deg": 15.000001420645443,
+    "final_feature_loss": 0.5772457122802734,
+    "graph_actions": 0,
+    "executed_motion_actions": 0,
+    "travel_distance_m": 0.0,
+    "action_budget": 250,
+    "horizon": 3,
+    "planner_simulator_queries": 0,
+    "limitations": [
+      "Navmesh-guided collection, not autonomous exploration",
+      "Deterministic camera-agent motion",
+      "Open-loop graph replay then local MPC",
+      "Single directed route, not a branching graph test"
+    ]
+  }
+}

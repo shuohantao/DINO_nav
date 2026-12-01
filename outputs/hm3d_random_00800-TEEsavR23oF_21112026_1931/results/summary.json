@@ -1,0 +1,116 @@
+{
+  "graph_mpc": {
+    "episodes": 5,
+    "successes": 0,
+    "success_rate": 0.0,
+    "spl": 0.0,
+    "median_final_position_m": 2.207,
+    "median_final_heading_deg": 15.0,
+    "median_actions": 306,
+    "median_travel_m": 15.01,
+    "terminations": {
+      "stop": 5
+    },
+    "goal_retrieved_within_1m": 1.0,
+    "median_goal_node_error_m": 0.302,
+    "median_local_plan_ms": 142.8,
+    "successes_by_scan": {
+      "00800-TEEsavR23oF": "0/5"
+    }
+  },
+  "local_mpc": {
+    "episodes": 5,
+    "successes": 0,
+    "success_rate": 0.0,
+    "spl": 0.0,
+    "median_final_position_m": 7.474,
+    "median_final_heading_deg": 120.0,
+    "median_actions": 1,
+    "median_travel_m": 0.0,
+    "terminations": {
+      "stop": 5
+    },
+    "goal_retrieved_within_1m": 0.0,
+    "median_goal_node_error_m": null,
+    "median_local_plan_ms": 152.3,
+    "successes_by_scan": {
+      "00800-TEEsavR23oF": "0/5"
+    }
+  },
+  "graph_replay": {
+    "episodes": 5,
+    "successes": 0,
+    "success_rate": 0.0,
+    "spl": 0.0,
+    "median_final_position_m": 2.207,
+    "median_final_heading_deg": 15.0,
+    "median_actions": 305,
+    "median_travel_m": 15.01,
+    "terminations": {
+      "stop": 5
+    },
+    "goal_retrieved_within_1m": 1.0,
+    "median_goal_node_error_m": 0.302,
+    "median_local_plan_ms": null,
+    "successes_by_scan": {
+      "00800-TEEsavR23oF": "0/5"
+    }
+  },
+  "graph_rgb_mpc": {
+    "episodes": 5,
+    "successes": 0,
+    "success_rate": 0.0,
+    "spl": 0.0,
+    "median_final_position_m": 2.207,
+    "median_final_heading_deg": 15.0,
+    "median_actions": 305,
+    "median_travel_m": 15.01,
+    "terminations": {
+      "stop": 5
+    },
+    "goal_retrieved_within_1m": 1.0,
+    "median_goal_node_error_m": 0.302,
+    "median_local_plan_ms": 4027.7,
+    "successes_by_scan": {
+      "00800-TEEsavR23oF": "0/5"
+    }
+  },
+  "graph_closed_mpc": {
+    "episodes": 5,
+    "successes": 1,
+    "success_rate": 0.2,
+    "spl": 0.1647,
+    "median_final_position_m": 0.806,
+    "median_final_heading_deg": 15.0,
+    "median_actions": 311,
+    "median_travel_m": 18.79,
+    "terminations": {
+      "stop": 5
+    },
+    "goal_retrieved_within_1m": 1.0,
+    "median_goal_node_error_m": 0.302,
+    "median_local_plan_ms": 153.3,
+    "successes_by_scan": {
+      "00800-TEEsavR23oF": "1/5"
+    }
+  },
+  "graph_align_mpc": {
+    "episodes": 5,
+    "successes": 0,
+    "success_rate": 0.0,
+    "spl": 0.0,
+    "median_final_position_m": 2.207,
+    "median_final_heading_deg": 15.0,
+    "median_actions": 306,
+    "median_travel_m": 13.83,
+    "terminations": {
+      "stop": 5
+    },
+    "goal_retrieved_within_1m": 1.0,
+    "median_goal_node_error_m": 0.302,
+    "median_local_plan_ms": 156.4,
+    "successes_by_scan": {
+      "00800-TEEsavR23oF": "0/5"
+    }
+  }
+}

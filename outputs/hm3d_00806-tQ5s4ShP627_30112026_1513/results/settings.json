@@ -1,0 +1,15 @@
+{
+  "dataset": "outputs/hm3d_00806-tQ5s4ShP627_30112026_1513/tours",
+  "methods": [
+    "graph_mpc",
+    "local_mpc",
+    "graph_replay",
+    "graph_rgb_mpc",
+    "closed_loop",
+    "graph_closed_mpc",
+    "graph_align_mpc",
+    "graph_mpc_pose"
+  ],
+  "local_budget": 250,
+  "align_coverage_weight": 0.0
+}

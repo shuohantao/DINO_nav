@@ -7,9 +7,9 @@
     "depth_edge_noise_m": 0.10
   },
   "actuation_only": {
-    "longitudinal_noise_m": 0.03,
-    "lateral_noise_m": 0.02,
-    "turn_noise_deg": 3
+    "longitudinal_noise_m": 0.05,
+    "lateral_noise_m": 0.03,
+    "turn_noise_deg": 5
   },
   "sensors_combined": {
     "rgb_model": "blur",
@@ -20,8 +20,8 @@
     "rgb_model": "blur",
     "rgb_patch_radius_px": 10,
     "depth_edge_noise_m": 0.10,
-    "longitudinal_noise_m": 0.03,
-    "lateral_noise_m": 0.02,
-    "turn_noise_deg": 3
+    "longitudinal_noise_m": 0.05,
+    "lateral_noise_m": 0.03,
+    "turn_noise_deg": 5
   }
 }

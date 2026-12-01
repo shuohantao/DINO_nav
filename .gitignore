@@ -15,7 +15,7 @@
 *.navmesh
 
 # Generated observations, graphs, plots, videos and local research drafts
-/outputs/
+/outputs/**.mp4
 /local_notes/
 *.npz
 *.npy
