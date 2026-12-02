@@ -1,0 +1,64 @@
+{
+  "episode": "00800-TEEsavR23oF-008",
+  "scan": "00800-TEEsavR23oF",
+  "geodesic_m": 3.62861,
+  "along_trajectory_m": 9.26171,
+  "start_anchor": 770,
+  "goal_anchor": 920,
+  "start": [
+    -5.921548,
+    3.75383,
+    0.216217944,
+    3.163378
+  ],
+  "goal": [
+    -3.219572,
+    5.045397,
+    2.310612991,
+    3.163378
+  ],
+  "local_budget": 250,
+  "seconds": 0.2,
+  "methods": {
+    "closed_loop": {
+      "method": "closed_loop",
+      "success": false,
+      "termination": "no_route",
+      "final_position_m": 2.9951380132517134,
+      "final_goal_dino_cosine_distance": 0.462361216545105,
+      "final_heading_deg": 119.99999837019021,
+      "actions": 0,
+      "motion_actions": 0,
+      "travel_m": 0.0,
+      "start_node": 776,
+      "goal_node": 757,
+      "graph_actions": 0,
+      "graph_plan_ms": 37.56553299899679,
+      "local_plan_ms": [],
+      "action_trace": [],
+      "start_node_error_m": 0.7080926041422212,
+      "goal_node_error_m": 3.3052889663720793,
+      "spl": 0.0
+    },
+    "graph_replay": {
+      "method": "graph_replay",
+      "success": false,
+      "termination": "no_route",
+      "final_position_m": 2.9951380132517134,
+      "final_goal_dino_cosine_distance": 0.462361216545105,
+      "final_heading_deg": 119.99999837019021,
+      "actions": 0,
+      "motion_actions": 0,
+      "travel_m": 0.0,
+      "start_node": 776,
+      "goal_node": 757,
+      "graph_actions": 0,
+      "graph_plan_ms": 33.61940200011304,
+      "local_plan_ms": [],
+      "action_trace": [],
+      "start_node_error_m": 0.7080926041422212,
+      "goal_node_error_m": 3.3052889663720793,
+      "spl": 0.0
+    }
+  }
+}

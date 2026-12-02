@@ -1,0 +1,8 @@
+{
+  "dataset": "configs/hm3d_minival_tours",
+  "methods": [
+    "closed_loop",
+    "graph_replay"
+  ],
+  "local_budget": 250
+}
