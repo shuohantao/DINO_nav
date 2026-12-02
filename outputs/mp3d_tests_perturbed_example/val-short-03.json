@@ -1,0 +1,149 @@
+{
+  "episode": "val-short-03",
+  "split": "val",
+  "group": "short",
+  "geodesic_m": 0.92786,
+  "survey_actions": 20,
+  "survey_start": [
+    -5.530774,
+    -0.587044,
+    -1.047197551
+  ],
+  "start": [
+    -5.446824,
+    -0.695159,
+    -1.308996955
+  ],
+  "goal": [
+    -6.368927,
+    -0.591996,
+    -1.570796281
+  ],
+  "straight_line_m": 0.92786,
+  "along_survey_m": 0.75,
+  "min_survey_start_gap_m": 0.13688121736049652,
+  "min_survey_goal_gap_m": 0.22925323247909546,
+  "methods": {
+    "graph_mpc": {
+      "method": "graph_mpc",
+      "success": false,
+      "termination": "stop",
+      "final_position_m": 0.5989705958144315,
+      "final_goal_dino_cosine_distance": 0.18911731243133545,
+      "final_heading_deg": 4.829672958079943e-06,
+      "actions": 12,
+      "motion_actions": 11,
+      "travel_m": 1.500000068199839,
+      "start_node": 1,
+      "goal_node": 12,
+      "graph_actions": 11,
+      "graph_plan_ms": 26.328738998927292,
+      "local_plan_ms": [
+        53.52672499975597
+      ],
+      "action_trace": [
+        "forward",
+        "forward",
+        "forward",
+        "forward",
+        "forward",
+        "forward",
+        "forward",
+        "forward",
+        "forward",
+        "forward",
+        "left",
+        "stop"
+      ]
+    },
+    "local_mpc": {
+      "method": "local_mpc",
+      "success": false,
+      "termination": "stop",
+      "final_position_m": 0.6328398340090372,
+      "final_goal_dino_cosine_distance": 0.27874755859375,
+      "final_heading_deg": 4.829672958079943e-06,
+      "actions": 4,
+      "motion_actions": 3,
+      "travel_m": 0.30000000901192525,
+      "start_node": null,
+      "goal_node": null,
+      "graph_actions": 0,
+      "graph_plan_ms": null,
+      "local_plan_ms": [
+        56.68184800015297,
+        55.7882030007022,
+        53.3051999991585,
+        46.0510439988866
+      ],
+      "action_trace": [
+        "forward",
+        "forward",
+        "left",
+        "stop"
+      ]
+    },
+    "graph_replay": {
+      "method": "graph_replay",
+      "success": false,
+      "termination": "stop",
+      "final_position_m": 0.5989705958144315,
+      "final_goal_dino_cosine_distance": 0.18911731243133545,
+      "final_heading_deg": 4.829672958079943e-06,
+      "actions": 12,
+      "motion_actions": 11,
+      "travel_m": 1.500000068199839,
+      "start_node": 1,
+      "goal_node": 12,
+      "graph_actions": 11,
+      "graph_plan_ms": 21.22340399910172,
+      "local_plan_ms": [],
+      "action_trace": [
+        "forward",
+        "forward",
+        "forward",
+        "forward",
+        "forward",
+        "forward",
+        "forward",
+        "forward",
+        "forward",
+        "forward",
+        "left",
+        "stop"
+      ]
+    },
+    "graph_rgb_mpc": {
+      "method": "graph_rgb_mpc",
+      "success": false,
+      "termination": "stop",
+      "final_position_m": 0.5989705958144315,
+      "final_goal_dino_cosine_distance": 0.18911731243133545,
+      "final_heading_deg": 4.829672958079943e-06,
+      "actions": 12,
+      "motion_actions": 11,
+      "travel_m": 1.500000068199839,
+      "start_node": 1,
+      "goal_node": 12,
+      "graph_actions": 11,
+      "graph_plan_ms": 20.953870998710045,
+      "local_plan_ms": [
+        2063.6237359994993
+      ],
+      "action_trace": [
+        "forward",
+        "forward",
+        "forward",
+        "forward",
+        "forward",
+        "forward",
+        "forward",
+        "forward",
+        "forward",
+        "forward",
+        "left",
+        "stop"
+      ]
+    }
+  }
+}

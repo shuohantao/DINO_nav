@@ -1,0 +1,154 @@
+{
+  "graph_mpc": {
+    "episodes": 50,
+    "successes": 3,
+    "success_rate": 0.06,
+    "spl": 0.0431,
+    "median_final_position_m": 1.809,
+    "median_final_heading_deg": 7.5,
+    "median_actions": 146.5,
+    "median_travel_m": 7.62,
+    "terminations": {
+      "stop": 50
+    },
+    "goal_retrieved_within_1m": 0.94,
+    "median_goal_node_error_m": 0.442,
+    "median_local_plan_ms": 42.0,
+    "successes_by_scan": {
+      "00806-tQ5s4ShP627": "3/50"
+    }
+  },
+  "local_mpc": {
+    "episodes": 50,
+    "successes": 0,
+    "success_rate": 0.0,
+    "spl": 0.0,
+    "median_final_position_m": 5.455,
+    "median_final_heading_deg": 90.0,
+    "median_actions": 1.0,
+    "median_travel_m": 0.0,
+    "terminations": {
+      "stop": 50
+    },
+    "goal_retrieved_within_1m": 0.0,
+    "median_goal_node_error_m": null,
+    "median_local_plan_ms": 54.5,
+    "successes_by_scan": {
+      "00806-tQ5s4ShP627": "0/50"
+    }
+  },
+  "graph_replay": {
+    "episodes": 50,
+    "successes": 2,
+    "success_rate": 0.04,
+    "spl": 0.0313,
+    "median_final_position_m": 1.809,
+    "median_final_heading_deg": 7.5,
+    "median_actions": 145.5,
+    "median_travel_m": 7.62,
+    "terminations": {
+      "stop": 50
+    },
+    "goal_retrieved_within_1m": 0.94,
+    "median_goal_node_error_m": 0.442,
+    "median_local_plan_ms": null,
+    "successes_by_scan": {
+      "00806-tQ5s4ShP627": "2/50"
+    }
+  },
+  "graph_rgb_mpc": {
+    "episodes": 50,
+    "successes": 2,
+    "success_rate": 0.04,
+    "spl": 0.0313,
+    "median_final_position_m": 1.809,
+    "median_final_heading_deg": 7.5,
+    "median_actions": 145.5,
+    "median_travel_m": 7.62,
+    "terminations": {
+      "stop": 50
+    },
+    "goal_retrieved_within_1m": 0.94,
+    "median_goal_node_error_m": 0.442,
+    "median_local_plan_ms": 340.3,
+    "successes_by_scan": {
+      "00806-tQ5s4ShP627": "2/50"
+    }
+  },
+  "closed_loop": {
+    "episodes": 50,
+    "successes": 15,
+    "success_rate": 0.3,
+    "spl": 0.2001,
+    "median_final_position_m": 0.4,
+    "median_final_heading_deg": 0.0,
+    "median_actions": 79.0,
+    "median_travel_m": 7.72,
+    "terminations": {
+      "stop": 50
+    },
+    "goal_retrieved_within_1m": 0.94,
+    "median_goal_node_error_m": 0.442,
+    "median_local_plan_ms": 105.5,
+    "successes_by_scan": {
+      "00806-tQ5s4ShP627": "15/50"
+    }
+  },
+  "graph_closed_mpc": {
+    "episodes": 50,
+    "successes": 11,
+    "success_rate": 0.22,
+    "spl": 0.1387,
+    "median_final_position_m": 0.589,
+    "median_final_heading_deg": 15.0,
+    "median_actions": 152.0,
+    "median_travel_m": 8.84,
+    "terminations": {
+      "stop": 50
+    },
+    "goal_retrieved_within_1m": 0.94,
+    "median_goal_node_error_m": 0.442,
+    "median_local_plan_ms": 49.9,
+    "successes_by_scan": {
+      "00806-tQ5s4ShP627": "11/50"
+    }
+  },
+  "graph_align_mpc": {
+    "episodes": 50,
+    "successes": 2,
+    "success_rate": 0.04,
+    "spl": 0.0249,
+    "median_final_position_m": 1.71,
+    "median_final_heading_deg": 0.0,
+    "median_actions": 146.5,
+    "median_travel_m": 7.61,
+    "terminations": {
+      "stop": 50
+    },
+    "goal_retrieved_within_1m": 0.94,
+    "median_goal_node_error_m": 0.442,
+    "median_local_plan_ms": 66.5,
+    "successes_by_scan": {
+      "00806-tQ5s4ShP627": "2/50"
+    }
+  },
+  "graph_mpc_pose": {
+    "episodes": 50,
+    "successes": 45,
+    "success_rate": 0.9,
+    "spl": 0.5626,
+    "median_final_position_m": 0.122,
+    "median_final_heading_deg": 0.0,
+    "median_actions": 183.0,
+    "median_travel_m": 8.84,
+    "terminations": {
+      "stop": 50
+    },
+    "goal_retrieved_within_1m": 0.94,
+    "median_goal_node_error_m": 0.442,
+    "median_local_plan_ms": 1108.3,
+    "successes_by_scan": {
+      "00806-tQ5s4ShP627": "45/50"
+    }
+  }
+}

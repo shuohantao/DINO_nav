@@ -10,12 +10,14 @@ from time import perf_counter
 import numpy as np
 from scipy.ndimage import distance_transform_edt, gaussian_filter
 
+from closed_loop_estimation import ClosedLoopFollower
 from navigation import STEP, TURN, Dino, Graph, HabitatRoom, LocalMap, Planner, render_rgb_check
 
 ROOT = Path(__file__).resolve().parent
 MANIFEST = ROOT / 'configs/course_benchmark.json'
 PERTURBATIONS = ROOT / 'configs' / 'perturbation.json'
 METHODS = ('graph_mpc', 'local_mpc', 'graph_replay', 'graph_rgb_mpc')
+EXTRA_METHODS = ('closed_loop',)  # run only when named with --methods
 ACTIONS = {'F': 'forward', 'L': 'left', 'R': 'right'}
 ACTION_BUDGET = 250
 HORIZON = 3
@@ -263,6 +265,7 @@ def run_trial(env, episode, graph, goal_features, goal_descriptor, goal_position
     graph_latency = None
     start_node = goal_node = None
     route = []
+    route_nodes = []
     termination = 'budget'
     if method != 'local_mpc':
         begin = perf_counter()
@@ -271,25 +274,44 @@ def run_trial(env, episode, graph, goal_features, goal_descriptor, goal_position
         try:
             nodes = graph.route(start_node, goal_node)
             route = [action for _, edge in nodes for action in edge]
+            route_nodes = [start_node] + [node for node, _ in nodes]
         except ValueError:
             # Retrieval can choose nodes in the wrong order on a directed survey.
             termination = 'no_route'
         graph_latency = (perf_counter() - begin) * 1000
 
+    follower = handover = None
+    true_poses = []
+    if method == 'closed_loop' and termination != 'no_route':
+        # Gets the route's node ids and the goal features; never a pose, map or simulator.
+        follower = ClosedLoopFollower(graph, route_nodes, goal_features, HORIZON)
+    replay = [] if follower else route  # closed_loop executes the route itself, step by step
+
     # Long trajectory datasets replay hundreds of recorded actions, so they can give
     # the local controller its own budget after the route instead of one shared cap.
     budget = ACTION_BUDGET if local_budget is None else len(route) + local_budget
     for index in range(0 if termination == 'no_route' else budget):
-        if index < len(route):
-            action = route[index]
+        if index < len(replay):
+            action = replay[index]
         elif method == 'graph_replay':
             action = 'stop'
         else:
             begin = perf_counter()
-            patches, _ = encoder(rgb)
-            local = (RGBPrediction(rgb, depth, patches, encoder) if method == 'graph_rgb_mpc'
-                     else LocalMap(depth, patches))
-            action, _ = planner.plan(local, goal_features)
+            if follower:
+                patches, descriptor = encoder(rgb)
+                action, info = follower.act(patches, descriptor, depth)
+                if handover is None:
+                    # Evaluation only: the true pose "x -z heading_deg" at each decision while it follows the
+                    # route, to score its pose estimates, and where it handed over to the final MPC.
+                    x, _, z = env.position()
+                    true_poses.append(f'{x:.3f} {-z:.3f} {math.degrees(env.heading()):.1f}')
+                    if info['mode'] == 'goal_mpc':
+                        handover = (len(actions), float(np.linalg.norm(np.array(env.position()) - goal_position)))
+            else:
+                patches, _ = encoder(rgb)
+                local = (RGBPrediction(rgb, depth, patches, encoder) if method == 'graph_rgb_mpc'
+                         else LocalMap(depth, patches))
+                action, _ = planner.plan(local, goal_features)
             local_latencies.append((perf_counter() - begin) * 1000)
         actions.append(action)
         if action == 'stop':
@@ -304,16 +326,24 @@ def run_trial(env, episode, graph, goal_features, goal_descriptor, goal_position
     # DINO returns unit-normalized CLS descriptors. Clamp roundoff before subtraction.
     image_cosine_distance = 1.0 - float(np.clip(final_descriptor @ goal_descriptor, -1.0, 1.0))
     success = termination == 'stop' and position_error <= .30 + 1e-6 and heading_error <= 15 + 1e-4
-    return dict(method=method, success=success, termination=termination, final_position_m=position_error,
-                final_goal_dino_cosine_distance=image_cosine_distance,
-                final_heading_deg=heading_error, actions=len(actions), motion_actions=len(positions)-1,
-                travel_m=float(np.linalg.norm(np.diff(positions, axis=0), axis=1).sum()),
-                start_node=start_node, goal_node=goal_node, graph_actions=min(len(route), budget),
-                graph_plan_ms=graph_latency,
-                local_plan_ms=local_latencies, action_trace=actions)
+    result = dict(method=method, success=success, termination=termination, final_position_m=position_error,
+                  final_goal_dino_cosine_distance=image_cosine_distance,
+                  final_heading_deg=heading_error, actions=len(actions), motion_actions=len(positions)-1,
+                  travel_m=float(np.linalg.norm(np.diff(positions, axis=0), axis=1).sum()),
+                  start_node=start_node, goal_node=goal_node, graph_actions=min(len(replay), budget),
+                  graph_plan_ms=graph_latency,
+                  local_plan_ms=local_latencies, action_trace=actions)
+    if follower:
+        # graph_actions: actions spent following the route. after_graph_position_m: distance to the goal then.
+        # route_tape: the recorded actions it followed. follower: its own trace, for closed_loop_report.py.
+        result.update(graph_actions=len(actions) if handover is None else handover[0], recorded_route=len(route),
+                      after_graph_position_m=None if handover is None else handover[1],
+                      route_tape=''.join(action[0].upper() for action in route),
+                      follower=follower.record(), true_poses=true_poses)
+    return result
 
 
-def run_episode(env, episode, encoder, conditions=None):
+def run_episode(env, episode, encoder, conditions=None, methods=METHODS):
     graph, goal_rgb, position, heading, gaps = prepare_episode(env, episode, encoder)
     result = dict(episode=episode['id'], split=episode['split'], group=episode['group'],
                   geodesic_m=episode['geodesic_m'], survey_actions=len(episode['survey']),
@@ -323,7 +353,7 @@ def run_episode(env, episode, encoder, conditions=None):
         patches, descriptor = encoder(goal_rgb)
         result['methods'] = {
             method: run_trial(env, episode, graph, patches, descriptor, position, heading, method, encoder)
-            for method in METHODS
+            for method in methods
         }
         for name, noise in (conditions or {}).items():
             result.setdefault('perturbations', {})[name] = {
@@ -333,7 +363,7 @@ def run_episode(env, episode, encoder, conditions=None):
                 'methods': {
                     method: run_trial(env, episode, graph, patches, descriptor, position, heading,
                                       method, encoder, noise)
-                    for method in METHODS
+                    for method in methods
                 },
             }
     return result
@@ -364,6 +394,8 @@ def main():
     parser.add_argument('--manifest', type=Path, default=MANIFEST)
     parser.add_argument('--data-dir', type=Path, default=ROOT / 'data/mp3d_example')
     parser.add_argument('--output', type=Path, default=ROOT / 'outputs/course_benchmark')
+    parser.add_argument('--methods', nargs='+', choices=METHODS + EXTRA_METHODS, default=list(METHODS),
+                        help='Methods to run (default: the four baselines; closed_loop runs only when named)')
     parser.add_argument('--rgb-patch-radius-px', type=float, default=0.0,
                         help='Enable RGB noise with this typical patch radius in pixels')
     parser.add_argument('--rgb-noise-max', type=float, default=32.0,
@@ -415,7 +447,7 @@ def main():
     try:
         for episode in episodes:
             out = args.output / (episode['id'] + '.json')
-            result = run_episode(env, episode, encoder, conditions)
+            result = run_episode(env, episode, encoder, conditions, args.methods)
             if args.check_data:
                 print(f"{episode['id']}: {result['along_survey_m']:.3f} m along survey; "
                       f"{result['geodesic_m']:.3f} m by shortest path", flush=True)

@@ -1,21 +1,25 @@
 """Build an HTML benchmark report and replay saved controller actions as MP4s."""
 import argparse
+from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 import json
 import math
 import os
 from pathlib import Path
-from shutil import copyfileobj
+from shutil import copyfileobj, which
 from statistics import median
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from threading import Lock
 from types import SimpleNamespace
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 import numpy as np
+from matplotlib.figure import Figure
 from PIL import Image, ImageDraw
 from scipy.ndimage import binary_erosion
 
@@ -36,6 +40,7 @@ METHODS = {
     'graph_closed_mpc': 'Closed-loop graph + MPC',
     'graph_align_mpc': 'Aligned graph replay + MPC',
     'graph_mpc_pose': 'Graph + pose-space MPC',
+    'closed_loop': 'Graph + pose-estimate following',
 }
 SIZE = (1120, 704)
 FPS = 6
@@ -185,7 +190,140 @@ def perturbation_table(settings):
     return '<div class="settings">' + table(headings, [values]) + '</div>'
 
 
-def render_report(output, episodes, conditions, clips, failures, server_url=None):
+def matlab_chart(title, label, configs, methods, colors, values, filename, percent):
+    def literal(value):
+        return "'" + value.replace("'", "''") + "'"
+
+    def labels(items):
+        return '{' + ', '.join(literal(item) for item in items) + '}'
+
+    matrix = '; '.join(' '.join('NaN' if np.isnan(value) else repr(float(value)) for value in row)
+                       for row in values)
+    palette = '; '.join(' '.join(f'{int(color[i:i+2], 16) / 255:.6f}' for i in (1, 3, 5))
+                        for color in colors)
+    return '\n'.join([
+        "% Run this script in MATLAB to save an editable figure in the current folder.",
+        "f = figure('Visible', 'off', 'Color', 'white');",
+        "ax = axes('Parent', f);",
+        f"values = [{matrix}];",
+        f"colors = [{palette}];",
+        # MATLAB treats a single-row matrix as a vector. Add a hidden second group.
+        "n = size(values, 1);",
+        "if n == 1 && size(values, 2) > 1",
+        "    values(2, :) = NaN;",
+        "end",
+        "bars = bar(ax, 1:size(values, 1), values, 'grouped');",
+        "for k = 1:numel(bars)",
+        "    bars(k).FaceColor = colors(k, :);",
+        "end",
+        "xlim(ax, [0.5 n+0.5]);",
+        f"set(ax, 'XTick', 1:n, 'XTickLabel', {labels(configs)}, 'TickLabelInterpreter', 'none');",
+        f"title(ax, {literal(title)}, 'Interpreter', 'none');",
+        f"ylabel(ax, {literal(label)}, 'Interpreter', 'none');",
+        "xlabel(ax, 'Configuration');",
+        f"legend(ax, bars, {labels(methods)}, 'Location', 'northoutside', 'Interpreter', 'none');",
+        "grid(ax, 'on');",
+        "ylim(ax, [0 105]);" if percent else "limits = ylim(ax); ylim(ax, [0 max(limits(2), eps)]);",
+        f"savefig(f, {literal(filename)});",
+        "close(f);",
+        "",
+    ])
+
+
+def matlab_figures(scripts, executable):
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        commands = []
+        for stem, script in scripts.items():
+            (root / f'{stem}.m').write_text(script, encoding='utf-8')
+            commands.append(f"run('{stem}.m')")
+        subprocess.run([executable, '-batch', '; '.join(commands)], cwd=root, check=True)
+        return {stem: (root / f'{stem}.fig').read_bytes() for stem in scripts}
+
+
+def report_graphs(conditions, names, matlab=None):
+    """Pool episodes across scenes for each controller and condition."""
+    metrics = (('success', 'Success rate (%)'), *(
+        (field, f'Median {label.lower()}') for field, label in METRICS))
+    methods = [method for method in METHODS if any(
+        method in row['methods'] for _, trials in conditions.values() for row in trials.values())]
+    if not methods:
+        return '<details><summary>Graphs</summary><p>No controller results available.</p></details>'
+
+    grouped = {
+        method: [[row['methods'][method] for row in conditions[name][1].values()
+                  if method in row['methods']] for name in names]
+        for method in methods
+    }
+    palette = ('#65daca', '#91b6ff', '#ffbf73', '#db9df1',
+               '#b4d77a', '#ff9189', '#8dd8ff', '#efd475')
+    centers = np.arange(len(names))
+    width = .82 / len(methods)
+    parts = ['<details class="graphs"><summary>Graphs</summary>']
+    if not matlab:
+        parts.append('<p>Use <code>--matlab</code> to enable direct FIG downloads. '
+                     'The MATLAB scripts below can also generate the figures.</p>')
+    scripts, images = {}, {}
+    for field, label in metrics:
+        title = f'{label} · all scenes'
+        series = []
+        fig = Figure(figsize=(max(9, 1.5 * len(names)), 5), facecolor='#1a252e',
+                     layout='constrained')
+        ax = fig.subplots()
+        ax.set_facecolor('#1a252e')
+        for index, method in enumerate(methods):
+            color = palette[index % len(palette)]
+            values = []
+            for results in grouped[method]:
+                samples = [r[field] for r in results if r.get(field) is not None]
+                if not samples:
+                    values.append(np.nan)
+                elif field == 'success':
+                    values.append(100 * sum(samples) / len(samples))
+                else:
+                    values.append(median(samples))
+            x = centers + (index - (len(methods) - 1) / 2) * width
+            ax.bar(x, values, width=width * .88, color=color, alpha=.66, label=METHODS[method])
+            series.append(values)
+        ax.set_title(title, color='#edf3f4', fontweight='bold', pad=12)
+        ax.set_ylabel(label, color='#aab9c5')
+        ax.set_xlabel('Configuration', color='#aab9c5')
+        ax.set_xticks(centers, [name.replace('_', '\n') for name in names])
+        ax.tick_params(colors='#aab9c5', length=0)
+        ax.set_axisbelow(True)
+        ax.grid(axis='y', color='#354652')
+        for spine in ax.spines.values():
+            spine.set_visible(False)
+        ax.set_ylim(bottom=0, top=105 if field == 'success' else None)
+        if field == 'success':
+            ax.set_yticks(range(0, 101, 20))
+        ax.legend(loc='lower center', bbox_to_anchor=(.5, 1.12), ncol=min(3, len(methods)),
+                  fontsize=8, frameon=False, labelcolor='#edf3f4')
+        with BytesIO() as image:
+            fig.savefig(image, format='png', dpi=130)
+            images[field] = (title, b64encode(image.getvalue()).decode('ascii'))
+        scripts[field] = matlab_chart(
+            title, label, [name.replace('_', ' ') for name in names],
+            [METHODS[method] for method in methods],
+            [palette[i % len(palette)] for i in range(len(methods))],
+            np.array(series).T, f'{field}.fig', field == 'success')
+    figures = matlab_figures(scripts, matlab) if matlab else {}
+    for field, (title, encoded) in images.items():
+        parts.append(f'<img loading="lazy" alt="{escape(title)}" src="data:image/png;base64,{encoded}">')
+        if field in figures:
+            data = b64encode(figures[field]).decode('ascii')
+            parts.append(f'<a class="graph-download" download="{field}.fig" '
+                         f'href="data:application/octet-stream;base64,{data}">Save MATLAB .fig</a>')
+        else:
+            data = b64encode(scripts[field].encode('utf-8')).decode('ascii')
+            parts.append('<button disabled>Save MATLAB .fig</button> '
+                         f'<a class="graph-download" download="{field}.m" '
+                         f'href="data:application/octet-stream;base64,{data}">Download MATLAB script</a>')
+    parts.append('</details>')
+    return ''.join(parts)
+
+
+def render_report(output, episodes, conditions, clips, failures, server_url=None, matlab=None):
     parts = ["""<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>DINO-Nav benchmark report</title>
@@ -194,6 +332,8 @@ body{margin:2rem auto;padding:0 1rem;max-width:1250px;background:#111920;color:#
 a{color:#7fe2d2} h2{margin-top:2.5rem} table{border-collapse:collapse;width:100%;margin:.8rem 0}
 th,td{text-align:left;padding:.45rem;border-bottom:1px solid #354652} th{color:#aab9c5}
 details{margin:.5rem 0;padding:.6rem;background:#1a252e} summary{cursor:pointer}
+.graphs img{display:block;width:100%;height:auto;margin:.75rem 0}
+.graph-download{display:inline-block;padding:.4rem .7rem;border:1px solid #47626d;border-radius:.25rem}
 video{width:100%;max-width:740px} code{overflow-wrap:anywhere} section{overflow-x:auto}
 button{margin:.25rem 0;padding:.4rem .7rem;cursor:pointer}
 .settings{overflow-x:auto}
@@ -216,6 +356,7 @@ the trial used its action allowance without a stop. Success requires a stop with
                      '<p class="server-notice" hidden>To render or delete videos, keep the '
                      f'visualizer running and <a href="{url}">open the served report</a>.</p>')
     names = sorted(conditions, key=lambda name: (name != 'nominal', name))
+    parts.append(report_graphs(conditions, names, matlab))
     parts.append('<nav>' + ' · '.join(
         f'<a href="#{escape(name, quote=True)}">{escape(name.replace("_", " ").title())}</a>'
         for name in names) + '</nav>')
@@ -391,7 +532,7 @@ def serve_report(output, episodes, conditions, args):
 
         with ThreadingHTTPServer(('127.0.0.1', args.port), Handler) as server:
             url = f'http://127.0.0.1:{server.server_port}'
-            render_report(output, episodes, conditions, {}, {}, server_url=url)
+            render_report(output, episodes, conditions, {}, {}, server_url=url, matlab=args.matlab)
             print(f'Open {url} · Ctrl+C to stop', flush=True)
             try:
                 server.serve_forever()
@@ -531,8 +672,15 @@ def main():
     parser.add_argument('--method', action='append', choices=METHODS, help='Render videos only for this method')
     parser.add_argument('--serve', action='store_true', help='Serve a report that renders videos on demand')
     parser.add_argument('--port', type=int, default=8765, help='Local report server port')
+    parser.add_argument('--matlab', nargs='?', const='matlab', metavar='EXECUTABLE',
+                        help='Add editable FIG downloads using MATLAB (default executable: matlab)')
     parser.add_argument('--video-only', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.matlab:
+        executable = which(args.matlab)
+        if executable is None:
+            parser.error(f'MATLAB executable not found: {args.matlab}')
+        args.matlab = str(Path(executable).resolve())
 
     episodes, conditions = load_conditions(args.run_dir)
     for values, available in ((args.episode, episodes), (args.condition, conditions)):
@@ -560,7 +708,7 @@ def main():
                 if key not in failures and (output / relative).is_file():
                     clips[key] = relative
     print(f'[Report] Writing {output / "index.html"}', flush=True)
-    path = render_report(output, episodes, conditions, clips, failures)
+    path = render_report(output, episodes, conditions, clips, failures, matlab=args.matlab)
     print(f'[Report] Saved {path} · {len(clips)} videos attached · {len(failures)} replay failures',
           flush=True)
     if failures:
