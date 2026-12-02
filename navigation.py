@@ -4,6 +4,7 @@ Coordinates: camera x right, y down, z forward. Planar pose is (x,z,yaw),
 positive yaw turns right. Metric depth is an explicit RGB-D sensor assumption.
 """
 from __future__ import annotations
+import functools
 import heapq
 import itertools
 import math
@@ -35,6 +36,12 @@ def motion(pose, action):
 def rotation(yaw):
     c, s = math.cos(yaw), math.sin(yaw)
     return np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
+
+@functools.lru_cache(maxsize=None)
+def torch_device():
+    """torch, imported on first use, and the device for the batched pose search."""
+    import torch
+    return torch, 'cuda' if torch.cuda.is_available() else 'cpu'
 
 class Dino:
     def __init__(self):
@@ -72,6 +79,15 @@ class LocalMap:
         self.features = features[v//4,u//4][valid]
         self.patch = (v//4*16 + u//4)[valid]   # source patch of each point, for render_many
         self.grid = features.reshape(256, -1)
+        self._tensors = self._similarity = None   # caches for the batched pose search
+
+    def similarity(self, goal):
+        """Cosine similarity of each patch of this view (rows) with each cell of goal (columns). A search
+        scores many pose grids against one goal, so the last goal's matrix is kept."""
+        if self._similarity is None or self._similarity[0] is not goal:
+            self._similarity = goal, (normalize(self.grid.astype(np.float64))
+                                      @ normalize(goal.reshape(256, -1).astype(np.float64)).T)
+        return self._similarity[1]
 
     def visible_patches(self, pose):
         """Return the common score mask and the source point nearest each visible patch."""
@@ -103,39 +119,66 @@ class LocalMap:
         body = (p[:,1]>-.25)&(p[:,1]<1.05)
         return bool(np.any(body & ((p[:,0]-x)**2+(p[:,2]-z)**2 < .25**2)))
 
-    def render_many(self, poses, chunk=128):
+    def render_many(self, poses, chunk=512):
         """Vectorized visible_patches for many poses: the source patch of the nearest point in each of the
-        256 cells, or -1 where nothing projects. Same projection and nearest-surface rule as render()."""
+        256 cells, or -1 where nothing projects. Same projection and nearest-surface rule as render().
+
+        Runs in float64 torch, on the GPU when there is one. Each step is a separate IEEE operation, so the
+        result matches the numpy projection exactly.
+        """
+        torch, device = torch_device()
         poses = np.asarray(poses, float)
         out = np.full((len(poses), 256), -1, np.int64)
-        px, py, pz = self.points[:, 0], self.points[:, 1], self.points[:, 2]
-        index = np.arange(len(px))
+        count = len(self.points)
+        if not count:
+            return out
+        points, patch, _ = self.tensors()
+        px, py, pz = points[:, 0], points[:, 1], points[:, 2]
+        index = torch.arange(count, device=device)
+        spare = index % 256
         for start in range(0, len(poses), chunk):
             block = poses[start:start + chunk]
-            c, s = np.cos(block[:, 2])[:, None], np.sin(block[:, 2])[:, None]
-            dx, dz = px[None] - block[:, None, 0], pz[None] - block[:, None, 1]
+            n = len(block)
+            columns = np.stack([np.cos(block[:, 2]), np.sin(block[:, 2]), block[:, 0], block[:, 1]])
+            c, s, bx, bz = torch.from_numpy(columns[:, :, None]).to(device)
+            dx, dz = px[None] - bx, pz[None] - bz
             x, z = c * dx - s * dz, s * dx + c * dz   # (points - [x, 0, z]) @ rotation(yaw)
-            with np.errstate(all='ignore'):
-                u = np.floor(8 * x / z + 8)
-                v = np.floor(8 * py[None] / z + 8)
+            u = torch.floor(8 * x / z + 8)
+            v = torch.floor(8 * py[None] / z + 8)
             keep = (z > .05) & (u >= 0) & (u < 16) & (v >= 0) & (v < 16)
-            b, k = np.nonzero(keep)
-            cell = (v[b, k] * 16 + u[b, k]).astype(np.int64)
-            key = b * 256 + cell
-            order = np.lexsort((index[k], z[b, k], key))  # by cell, then depth, then point order
-            keys, first = np.unique(key[order], return_index=True)
-            out[start + keys // 256, keys % 256] = self.patch[k[order[first]]]
+            # Each pose has its own 256 cells. Points that project nowhere are spread over them at infinite
+            # depth, which never wins; one shared overflow cell would serialize the GPU's atomic updates.
+            rows = 256 * torch.arange(n, device=device)[:, None]
+            cell = (torch.where(keep, (v * 16 + u).clamp(0, 255).long(), spare) + rows).ravel()
+            nearest = torch.full((256 * n,), math.inf, dtype=z.dtype, device=device)
+            nearest.scatter_reduce_(0, cell, torch.where(keep, z, math.inf).ravel(), 'amin')
+            # The nearest surface in each cell; on equal depth, the earlier point.
+            hit = keep & (z == nearest[cell].view(n, count))
+            first = torch.full((256 * n,), count, device=device)
+            first.scatter_reduce_(0, cell, torch.where(hit, index, count).ravel(), 'amin')
+            first = first.view(n, 256)
+            out[start:start + n] = torch.where(first < count, patch[first.clamp(max=count - 1)], -1).cpu().numpy()
         return out
+
+    def tensors(self):
+        """The points, their source patches, and the (x, z) of points at body height, on the search device."""
+        if self._tensors is None:
+            torch, device = torch_device()
+            p = self.points
+            body = p[(p[:, 1] > -.25) & (p[:, 1] < 1.05)][:, [0, 2]]
+            self._tensors = tuple(torch.from_numpy(np.ascontiguousarray(a)).to(device)
+                                  for a in (p, self.patch, body))
+        return self._tensors
 
     def collides_many(self, positions):
         """Vectorized collision() for an array of (x, z) positions."""
-        p = self.points
-        body = p[(p[:, 1] > -.25) & (p[:, 1] < 1.05)][:, [0, 2]]
+        torch, device = torch_device()
+        body = self.tensors()[2]
         if not len(body):
             return np.zeros(len(positions), bool)
-        positions = np.asarray(positions, float)
+        positions = torch.from_numpy(np.asarray(positions, float)).to(device)
         d2 = ((positions[:, None, :] - body[None]) ** 2).sum(-1)
-        return (d2 < .25 ** 2).any(1)
+        return (d2 < .25 ** 2).any(1).cpu().numpy()
 
 def feature_loss(pred, target, mask, coverage_weight=.4):
     coverage = float(mask.mean())
@@ -207,9 +250,9 @@ class Planner:
     def pose_losses(self, local, poses, goal):
         """feature_loss of the predicted view at each pose, vectorized over poses."""
         patches = local.render_many(poses)
-        similarity = normalize(local.grid.astype(np.float64)) @ normalize(goal.reshape(256, -1).astype(np.float64)).T
         mask = patches >= 0
-        cosine = np.where(mask, 1 - similarity[np.maximum(patches, 0), np.arange(256)], 0.)
+        # similarity[patch, cell] for each pose's 256 cells, indexing the flattened matrix.
+        cosine = np.where(mask, 1 - np.take(local.similarity(goal), np.maximum(patches, 0) * 256 + np.arange(256)), 0.)
         visible = mask.sum(1)
         coverage = visible / 256
         loss = cosine.sum(1) / np.maximum(visible, 1) + self.coverage_weight * (1 - coverage)

@@ -311,8 +311,11 @@ covers the condition settings and
 replays saved episodes as videos.
 
 On the GPU setup above, `graph_mpc` takes about 5 s per episode and
-`graph_mpc_pose` 1–7 minutes, because each pose estimate scores a few thousand
-candidate views.
+`graph_mpc_pose` 4–60 s, because each pose estimate scores a few thousand
+candidate views. That search runs in torch on the GPU, or on the CPU without
+one. Most of the remaining time is Habitat rendering, which uses Mesa's CPU
+renderer in WSL. Building a scan's graph renders and encodes every tour view,
+which takes 15 s to 2 minutes per scan here.
 
 Results on HM3D minival, 5 episodes per scan (success = STOP within 0.30 m and 15°):
 
