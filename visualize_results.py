@@ -1,8 +1,10 @@
 """Build an HTML benchmark report and replay saved controller actions as MP4s."""
 import argparse
+from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 import json
 import math
 import os
@@ -16,6 +18,7 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 import numpy as np
+from matplotlib.figure import Figure
 from PIL import Image, ImageDraw
 from scipy.ndimage import binary_erosion
 
@@ -186,6 +189,68 @@ def perturbation_table(settings):
     return '<div class="settings">' + table(headings, [values]) + '</div>'
 
 
+def report_graphs(conditions, names):
+    """Pool episodes across scenes for each controller and condition."""
+    metrics = (('success', 'Success rate (%)'), *(
+        (field, f'Median {label.lower()}') for field, label in METRICS))
+    methods = [method for method in METHODS if any(
+        method in row['methods'] for _, trials in conditions.values() for row in trials.values())]
+    if not methods:
+        return '<details><summary>Graphs</summary><p>No controller results available.</p></details>'
+
+    grouped = {
+        method: [[row['methods'][method] for row in conditions[name][1].values()
+                  if method in row['methods']] for name in names]
+        for method in methods
+    }
+    palette = ('#65daca', '#91b6ff', '#ffbf73', '#db9df1',
+               '#b4d77a', '#ff9189', '#8dd8ff', '#efd475')
+    centers = np.arange(len(names))
+    width = .82 / len(methods)
+    parts = ['<details class="graphs"><summary>Graphs</summary>']
+    for field, label in metrics:
+        title = f'{label} · all scenes'
+        fig = Figure(figsize=(max(9, 1.5 * len(names)), 5), facecolor='#1a252e',
+                     layout='constrained')
+        ax = fig.subplots()
+        ax.set_facecolor('#1a252e')
+        for index, method in enumerate(methods):
+            color = palette[index % len(palette)]
+            values = []
+            for results in grouped[method]:
+                samples = [r[field] for r in results if r.get(field) is not None]
+                if not samples:
+                    values.append(np.nan)
+                elif field == 'success':
+                    values.append(100 * sum(samples) / len(samples))
+                else:
+                    values.append(median(samples))
+            x = centers + (index - (len(methods) - 1) / 2) * width
+            ax.bar(x, values, width=width * .88, color=color, alpha=.66, label=METHODS[method])
+            ax.scatter(x, values, marker='D', s=27, color=color, edgecolor='#111920',
+                       linewidth=.6, zorder=3, clip_on=False)
+        ax.set_title(title, color='#edf3f4', fontweight='bold', pad=12)
+        ax.set_ylabel(label, color='#aab9c5')
+        ax.set_xlabel('Configuration', color='#aab9c5')
+        ax.set_xticks(centers, [name.replace('_', '\n') for name in names])
+        ax.tick_params(colors='#aab9c5', length=0)
+        ax.set_axisbelow(True)
+        ax.grid(axis='y', color='#354652')
+        for spine in ax.spines.values():
+            spine.set_visible(False)
+        ax.set_ylim(bottom=0, top=105 if field == 'success' else None)
+        if field == 'success':
+            ax.set_yticks(range(0, 101, 20))
+        ax.legend(loc='lower center', bbox_to_anchor=(.5, 1.12), ncol=min(3, len(methods)),
+                  fontsize=8, frameon=False, labelcolor='#edf3f4')
+        with BytesIO() as image:
+            fig.savefig(image, format='png', dpi=130)
+            encoded = b64encode(image.getvalue()).decode('ascii')
+        parts.append(f'<img loading="lazy" alt="{escape(title)}" src="data:image/png;base64,{encoded}">')
+    parts.append('</details>')
+    return ''.join(parts)
+
+
 def render_report(output, episodes, conditions, clips, failures, server_url=None):
     parts = ["""<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -195,6 +260,7 @@ body{margin:2rem auto;padding:0 1rem;max-width:1250px;background:#111920;color:#
 a{color:#7fe2d2} h2{margin-top:2.5rem} table{border-collapse:collapse;width:100%;margin:.8rem 0}
 th,td{text-align:left;padding:.45rem;border-bottom:1px solid #354652} th{color:#aab9c5}
 details{margin:.5rem 0;padding:.6rem;background:#1a252e} summary{cursor:pointer}
+.graphs img{display:block;width:100%;height:auto;margin:.75rem 0}
 video{width:100%;max-width:740px} code{overflow-wrap:anywhere} section{overflow-x:auto}
 button{margin:.25rem 0;padding:.4rem .7rem;cursor:pointer}
 .settings{overflow-x:auto}
@@ -217,6 +283,7 @@ the trial used its action allowance without a stop. Success requires a stop with
                      '<p class="server-notice" hidden>To render or delete videos, keep the '
                      f'visualizer running and <a href="{url}">open the served report</a>.</p>')
     names = sorted(conditions, key=lambda name: (name != 'nominal', name))
+    parts.append(report_graphs(conditions, names))
     parts.append('<nav>' + ' · '.join(
         f'<a href="#{escape(name, quote=True)}">{escape(name.replace("_", " ").title())}</a>'
         for name in names) + '</nav>')

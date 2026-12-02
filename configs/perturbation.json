@@ -1,7 +1,7 @@
 {
   "rgb_only": {
     "rgb_model": "blur",
-    "rgb_patch_radius_px": 10
+    "rgb_patch_radius_px": 50
   },
   "depth_only": {
     "depth_edge_noise_m": 0.10
@@ -13,12 +13,12 @@
   },
   "sensors_combined": {
     "rgb_model": "blur",
-    "rgb_patch_radius_px": 10,
+    "rgb_patch_radius_px": 50,
     "depth_edge_noise_m": 0.10
   },
   "all_combined": {
     "rgb_model": "blur",
-    "rgb_patch_radius_px": 10,
+    "rgb_patch_radius_px": 50,
     "depth_edge_noise_m": 0.10,
     "longitudinal_noise_m": 0.05,
     "lateral_noise_m": 0.03,
