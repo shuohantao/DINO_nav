@@ -41,6 +41,8 @@ METHODS = {
     'graph_align_mpc': 'Aligned graph replay + MPC',
     'graph_mpc_pose': 'Graph + pose-space MPC',
     'closed_loop': 'Graph + pose-estimate following',
+    'map_planner': 'SLAM map + grid planner',
+    'map_planner_oracle': 'SLAM map + grid planner (true poses)',
 }
 SIZE = (1120, 704)
 FPS = 6

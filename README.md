@@ -280,6 +280,31 @@ retrieval, final MPC, total budget, and success test:
   omits the planner's coverage penalty by default
   (`--align-coverage-weight 0`).
 
+### Classical baseline: `map_planner`
+
+The course guideline suggests comparing goal-image navigation with a map-based
+planner running on a SLAM map. `map_planner` ([`map_planner.py`](map_planner.py))
+is that baseline. It uses the same data as the graph methods and no DINO
+features:
+
+- **Map.** It replays the same tour and places each frame's depth in a metric
+  map. Poses come from odometry along the recorded actions. The height change of
+  each forward step comes from lining up the surfaces that consecutive depth
+  frames see, so floors and the stairs between them stay apart. The tour's start
+  pose only fixes the map's coordinate frame. Each frame also keeps its SIFT
+  features with their 3D map points.
+- **Localization.** A bag of SIFT words learned from the tour retrieves
+  candidate map frames. SIFT matching and PnP then place the goal photo and the
+  robot's start view in the map. While driving, the robot tracks its pose by
+  odometry and relocalizes every 3 actions.
+- **Planning.** Dijkstra runs over the walkable cells, with obstacles inflated by
+  the robot radius. The robot follows the path with forward and turn actions,
+  drives to the goal pose, and stops. When a relocalization shows that its
+  forward motion was blocked, it cuts the cells ahead and replans.
+
+It gets the same action budget per episode and the same success test.
+`map_planner_oracle` runs the same planner with the true goal and robot poses.
+
 ```bash
 # The final method on all 500 HM3D minival episodes.
 bash run_wsl.sh evaluate_trajectories.py --dataset configs/hm3d_minival_tours \
@@ -294,6 +319,11 @@ bash run_wsl.sh evaluate_trajectories.py --dataset configs/hm3d_minival_tours \
 bash run_wsl.sh evaluate_trajectories.py --dataset configs/hm3d_minival_tours \
   --data-dir data/scene_datasets/hm3d/minival --skip-episodes 5 --episodes-per-scan 5 \
   --methods graph_mpc graph_mpc_pose --output outputs/hm3d_heldout
+
+# The classical baseline on the same held-out episodes.
+bash run_wsl.sh evaluate_trajectories.py --dataset configs/hm3d_minival_tours \
+  --data-dir data/scene_datasets/hm3d/minival --skip-episodes 5 --episodes-per-scan 5 \
+  --methods map_planner --output outputs/hm3d_heldout_map
 ```
 
 Each episode writes one JSON file, so rerunning the same command resumes an
@@ -325,12 +355,27 @@ Results on HM3D minival, 5 episodes per scan (success = STOP within 0.30 m and 1
 | `graph_mpc` | 3/50 | 0.034 | 2/50 | 0.025 |
 | `graph_closed_mpc` | 4/50 | 0.037 | – | – |
 | `graph_mpc_pose` | 35/50 | 0.327 | 38/50 | 0.371 |
+| `map_planner` (classical baseline) | – | – | 40/50 | 0.623 |
 
 All `graph_mpc_pose` settings were tuned on the first 5 episodes per scan, so
 the held-out columns are the ones to quote. On the held-out episodes,
 `graph_mpc_pose` stops a median 0.16 m from the goal (`graph_mpc`: 3.85 m). Its
 12 failures are 5 goal nodes retrieved more than 1 m off, 4 other routes that
 ended more than 1.5 m from the goal, and 3 final approaches that stopped short.
+
+On the same held-out episodes, `map_planner` stops a median 0.09 m from the
+goal. Both methods succeed on 35 episodes; `graph_mpc_pose` alone succeeds on 3
+and `map_planner` alone on 5, so their success rates do not differ
+significantly. `map_planner`'s paths are shorter (higher SPL) because it plans
+through a metric map, while `graph_mpc_pose` replays the tour's route. Its map
+comes from noise-free simulated depth and nearly exact action odometry: pose
+errors on the 10 tours stay within 0.39 m horizontally and 0.40 m in height.
+Nine of its 10 failures are goal photos that did not localize, so it drove to
+the pose of the map frame retrieved for them instead; the tenth ran out of
+actions after its path was blocked repeatedly. It needs 6.6 ms per action on
+the CPU. Its settings were fixed on the tuning
+episodes; one held-out episode exposed a turning oscillation during
+development, and that fix is general.
 
 ## What the pipeline does
 
@@ -677,6 +722,9 @@ Renderer, dependency, and device differences may change numerical results.
 # These checks do not construct Habitat or load model weights.
 bash run_wsl.sh -m unittest -v test_core
 
+# The map_planner baseline's camera model, localization, planner, and odometry.
+bash run_wsl.sh -m unittest -v test_map_planner
+
 # Confirm dependency metadata is consistent.
 bash run_wsl.sh -m pip check
 ```
@@ -734,8 +782,9 @@ bash run_wsl.sh -m pip check
 configs/course_benchmark.json  Frozen validation and test episodes
 benchmark.py            Matched evaluation and dataset verification
 collect_trajectories.py Room- and area-covering trajectories and episode sampling across MP3D/HM3D scans
-evaluate_trajectories.py Navigation methods on trajectory datasets: graph_mpc_pose (final) and the closed-loop and alignment variants
+evaluate_trajectories.py Navigation methods on trajectory datasets: graph_mpc_pose (final), the closed-loop and alignment variants, and the map_planner baseline
 relative_pose.py        Drive-to-pose controller used by graph_mpc_pose
+map_planner.py          Classical baseline: map-based planner on a SLAM map built from the tour
 configs/hm3d_minival_tours/ HM3D minival trajectories and episodes
 configs/perturbation.json Sensor and actuation noise conditions for --perturbations
 configs/long_route.json  Reproducible pilot episode
@@ -752,6 +801,7 @@ run_wsl.sh              Python wrapper for the isolated environment
 environment.yml         Habitat/Python base dependencies
 requirements.txt        Pinned Python dependencies
 test_core.py            Lightweight correctness checks
+test_map_planner.py     Checks for map_planner
 ```
 
 `.gitignore` excludes `data/`, checkpoints/weights, `.cache/`, `.tools/`,

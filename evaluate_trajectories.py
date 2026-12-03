@@ -16,6 +16,9 @@ over holonomic candidate poses instead of action sequences, and a controller
 (relative_pose.py) drives to the best pose: onto the start node, back onto the
 route at periodic drift checks, and to the goal photo's pose. It uses the same
 inputs as graph_mpc. All variants have the same total budget as graph_mpc.
+
+map_planner is the classical comparison: a map-based planner on a SLAM map of the same tour
+(map_planner.py). map_planner_oracle is that planner given the true goal and robot poses.
 """
 import argparse
 from functools import partial
@@ -31,12 +34,14 @@ import numpy as np
 from benchmark import (ACTIONS, DEPTH_EDGE_SPREAD_PX, DEPTH_EDGE_THRESHOLD_M, EXTRA_METHODS, HORIZON,
                        METHODS, PERTURBATIONS, ROOT, TrialObservations, load_perturbations, run_trial)
 from collect_trajectories import available_scans, open_scan
+from map_planner import SlamMap, map_planner_trial
 from navigation import Dino, Graph, LocalMap, Planner
 import relative_pose as rp
 
 CLOSED_LOOP = 'graph_closed_mpc'
 ALIGNED = 'graph_align_mpc'
 POSE_MPC = 'graph_mpc_pose'
+MAP_PLANNER, MAP_ORACLE = 'map_planner', 'map_planner_oracle'
 # graph_mpc_pose settings, tuned on the first 5 episodes per scan of configs/hm3d_minival_tours.
 MPC_CONFIDENT_LOSS = .35  # an estimate counts only if its predicted loss is at most this...
 MPC_CONTRAST = .01        # ...and no pose 0.5 m away predicts as well (a flat landscape finds nothing)
@@ -56,28 +61,31 @@ WINDOW = 10      # route nodes searched when relocalizing; progress never moves 
 STALL = 20       # actions without progress before the target is advanced anyway
 
 
-def build_graph(env, trajectory, encoder, keep_features=False):
+def build_graph(env, trajectory, encoder, keep_features=False, slam_map=None):
     """Replay the tape with rendering. Patch features are kept (as float16) only for methods that servo to
-    nodes.
+    nodes. With slam_map (map_planner), every tour frame is also added to that metric map with its pose.
 
-    Node positions and headings are returned for scoring only; no method receives them.
+    Node positions and headings are returned for scoring only; no graph method receives them.
     """
     graph, positions, headings = Graph(), [], []
 
-    def add(rgb, action=None):
+    def add(rgb, depth, action=None):
         patches, descriptor = encoder(rgb)
         graph.add(patches.astype(np.float16) if keep_features else None, descriptor, [action] if action else None)
         positions.append(env.position())
         headings.append(env.heading())
+        if slam_map is not None:
+            # The tour's start pose only fixes the map's coordinate frame; later poses come from odometry.
+            slam_map.add(rgb, depth, action, start=(*positions[0], headings[0]))
 
-    rgb, _ = env.reset(trajectory['start'])
-    add(rgb)
+    add(*env.reset(trajectory['start']))
     for key in trajectory['actions']:
-        rgb, _ = env.step(ACTIONS[key])
-        add(rgb, ACTIONS[key])
+        add(*env.step(ACTIONS[key]), ACTIONS[key])
     positions = np.array(positions)
     if np.abs(positions[-1] - trajectory['end_position']).max() > 1e-5:
         raise RuntimeError('Trajectory replay diverged; run collect_trajectories.py --check')
+    if slam_map is not None:
+        slam_map.finalize()
     return graph, positions, np.array(headings)
 
 
@@ -406,9 +414,16 @@ def selected(record, args):
 
 
 def evaluate_scan(env, record, encoder, args, folder):
+    slam_map = SlamMap() if {MAP_PLANNER, MAP_ORACLE} & set(args.methods) else None
     graph, positions, headings = build_graph(
         env, record['trajectory'], encoder,
-        keep_features=bool({CLOSED_LOOP, ALIGNED, POSE_MPC, *EXTRA_METHODS} & set(args.methods)))
+        keep_features=bool({CLOSED_LOOP, ALIGNED, POSE_MPC, *EXTRA_METHODS} & set(args.methods)),
+        slam_map=slam_map)
+    if slam_map is not None:
+        # Evaluation only: how far the map's odometry poses drifted from the true tour poses.
+        drift = np.hypot(*(slam_map.poses[:, [0, 2]] - positions[:, [0, 2]]).T)
+        print(f"{record['scan']}: map pose error max {drift.max():.3f} m horizontal, "
+              f"{np.abs(slam_map.poses[:, 1] - positions[:, 1]).max():.3f} m height", flush=True)
     episodes = selected(record, args)
     for episode in episodes:
         path = folder / f"{episode['id']}.json"
@@ -425,7 +440,10 @@ def evaluate_scan(env, record, encoder, args, folder):
             for method in args.methods:
                 custom = {CLOSED_LOOP: closed_loop_trial,
                           ALIGNED: partial(aligned_trial, align_coverage_weight=args.align_coverage_weight),
-                          POSE_MPC: mpc_pose_trial}.get(method)
+                          POSE_MPC: mpc_pose_trial,
+                          MAP_PLANNER: partial(map_planner_trial, slam=slam_map, goal_rgb=goal_rgb),
+                          MAP_ORACLE: partial(map_planner_trial, slam=slam_map, goal_rgb=goal_rgb,
+                                              oracle=True)}.get(method)
                 if custom:
                     result = custom(env, episode, graph, goal_features, goal_descriptor, goal_position, goal_heading,
                                     encoder, args.local_budget, noise=noise)
@@ -539,7 +557,8 @@ def main():
                         help='Folder holding the scans, as used for collection')
     parser.add_argument('--dataset-config', type=Path, help='Required for MP3D; see collect_trajectories.py')
     parser.add_argument('--output', type=Path, required=True, help='Results folder; rerun the same command to resume')
-    parser.add_argument('--methods', nargs='+', choices=(*METHODS, *EXTRA_METHODS, CLOSED_LOOP, ALIGNED, POSE_MPC),
+    parser.add_argument('--methods', nargs='+', choices=(*METHODS, *EXTRA_METHODS, CLOSED_LOOP, ALIGNED, POSE_MPC,
+                                                       MAP_PLANNER, MAP_ORACLE),
                         default=[POSE_MPC], help='Methods to run (default: graph_mpc_pose, the final method)')
     parser.add_argument('--scans', nargs='+', help='Subset of the dataset scans')
     parser.add_argument('--episodes-per-scan', type=int, help='Evaluate only the first N episodes of each scan')
