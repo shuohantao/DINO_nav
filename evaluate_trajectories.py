@@ -34,6 +34,7 @@ import numpy as np
 from benchmark import (ACTIONS, DEPTH_EDGE_SPREAD_PX, DEPTH_EDGE_THRESHOLD_M, EXTRA_METHODS, HORIZON,
                        METHODS, PERTURBATIONS, ROOT, TrialObservations, load_perturbations, run_trial)
 from collect_trajectories import available_scans, open_scan
+from export_results_mat import export_results
 from map_planner import SlamMap, map_planner_trial
 from navigation import Dino, Graph, LocalMap, Planner
 import relative_pose as rp
@@ -619,6 +620,8 @@ def main():
         write_perturbation_reports(folder, scan, args.conditions)
     summary = summarize(args.output, args.methods)
     print(json.dumps(summary, indent=2))
+    if summary:
+        print(f'Saved {export_results(args.output)}', flush=True)
 
 
 if __name__ == '__main__':
